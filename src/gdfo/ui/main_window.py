@@ -6,6 +6,8 @@ import json
 import time
 from pathlib import Path
 
+import psutil
+
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
@@ -19,6 +21,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -48,6 +51,7 @@ from gdfo.monitoring.keyboard_layout import FN_COMBO_KEYS, FilteredKeyboardAnaly
 from gdfo.monitoring.live_monitor import LiveDevelopmentMonitor
 from gdfo.monitoring.text_recorder import AuthorizedTextRecorder
 from gdfo.reporting.pdf_generator import ConsolidatedPDFGenerator
+from gdfo.ui.app_access_page import ApplicationAccessManagerPage
 from gdfo.ui.keyboard_widget import FullKeyboardWidget
 from gdfo.ui.theme import DARK_CRIMSON_QSS
 
@@ -57,6 +61,7 @@ NAV_ITEMS = [
     "Session History",
     "Keyboard Analytics",
     "Application Activity",
+    "Application Access Manager",
     "Document Recorder",
     "Exact Text History",
     "Forensic Reports",
@@ -165,6 +170,11 @@ class ForensicsMainWindow(QMainWindow):
         self.consent_chk.toggled.connect(self._on_consent_toggled)
         top_bar.addWidget(self.consent_chk)
 
+        self.content_consent_chk = QCheckBox("Content Consent")
+        self.content_consent_chk.setChecked(self.config.content_tracking_consent_granted)
+        self.content_consent_chk.toggled.connect(self._on_content_consent_toggled)
+        top_bar.addWidget(self.content_consent_chk)
+
         self.session_status_lbl = QLabel("Session: IDLE")
         self.session_status_lbl.setStyleSheet("padding: 4px 10px; border-radius: 4px; background-color: #1E242E; color: #F87171; font-weight: bold;")
         top_bar.addWidget(self.session_status_lbl)
@@ -201,6 +211,12 @@ class ForensicsMainWindow(QMainWindow):
         self.stack.addWidget(self._build_session_history_page())
         self.stack.addWidget(self._build_keyboard_page())
         self.stack.addWidget(self._build_app_activity_page())
+        self.app_access_page = ApplicationAccessManagerPage(
+            self.monitor.app_access,
+            on_view_history=self._jump_to_app_history,
+            on_permissions_changed=self._populate_apps_list,
+        )
+        self.stack.addWidget(self.app_access_page)
         self.stack.addWidget(self._build_document_recorder_page())
         self.stack.addWidget(self._build_exact_text_history_page())
         self.stack.addWidget(self._build_reports_page())
@@ -239,11 +255,51 @@ class ForensicsMainWindow(QMainWindow):
             self.stack.setCurrentIndex(idx)
             self.refresh_all_views()
 
+    def _on_global_kb_toggled(self, checked: bool) -> None:
+        self.config.global_keyboard_monitoring_enabled = checked
+        if not checked and self.monitor.keyboard.is_running:
+            self.monitor.keyboard.stop()
+
+    def _jump_to_app_history(self, exe_name: str) -> None:
+        idx = NAV_ITEMS.index("Application Activity")
+        self.nav_list.setCurrentRow(idx)
+        self.refresh_all_views()
+
     def _on_consent_toggled(self, checked: bool) -> None:
         self.config.keyboard_consent_granted = checked
         self.security.set_keyboard_consent(checked)
         if not checked and self.monitor.keyboard.is_running:
             self.monitor.keyboard.stop()
+
+    def _confirm_content_tracking(self) -> bool:
+        apps_txt = ", ".join(self.config.content_tracking_apps) or "(none selected)"
+        roots_txt = ", ".join(self.config.watched_roots) or "(none configured — add in Settings)"
+        reply = QMessageBox.question(
+            self,
+            "Confirm Content Tracking",
+            "Enable exact document content tracking for your selected apps and watched folders?\n\n"
+            f"Selected Apps: {apps_txt}\n"
+            f"Watched Folders: {roots_txt}\n\n"
+            "Only non-sensitive documents in Watched Folders (or authorized editor streams) "
+            "edited by your selected apps will be recorded. Passwords, .env files, and "
+            "credentials are never recorded.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
+    def _on_content_consent_toggled(self, checked: bool) -> None:
+        if checked and not self._confirm_content_tracking():
+            self.content_consent_chk.blockSignals(True)
+            self.content_consent_chk.setChecked(False)
+            self.content_consent_chk.blockSignals(False)
+            self.config.content_tracking_consent_granted = False
+            if hasattr(self, "set_content_consent_chk"):
+                self.set_content_consent_chk.setChecked(False)
+            return
+        self.config.content_tracking_consent_granted = checked
+        if hasattr(self, "set_content_consent_chk"):
+            self.set_content_consent_chk.setChecked(checked)
 
     # -------------------- PAGE 0: OVERVIEW --------------------
     def _build_overview_page(self) -> QWidget:
@@ -323,6 +379,13 @@ class ForensicsMainWindow(QMainWindow):
         sub = QLabel("Raw typed text, passwords, clipboard contents, and keystroke sequences are NEVER captured.")
         sub.setStyleSheet("color: #94A3B8;")
         layout.addWidget(sub)
+
+        self.global_kb_enabled_chk = QCheckBox(
+            "Global Keyboard Monitoring Enabled (Aggregate Metadata Only — Independent of Per-App Permissions)"
+        )
+        self.global_kb_enabled_chk.setChecked(self.config.global_keyboard_monitoring_enabled)
+        self.global_kb_enabled_chk.toggled.connect(self._on_global_kb_toggled)
+        layout.addWidget(self.global_kb_enabled_chk)
 
         self.kb_banner = QLabel("SYSTEM-WIDE KEYBOARD TRACKING STOPPED")
         self.kb_banner.setStyleSheet("padding: 8px; background-color: #2A1215; border: 1px solid #B91C1C; border-radius: 4px; font-weight: bold; color: #FCA5A5;")
@@ -578,6 +641,48 @@ class ForensicsMainWindow(QMainWindow):
         self.set_startup_chk.setChecked(WindowsStartupManager().is_startup_enabled())
         layout.addWidget(self.set_startup_chk)
 
+        self.set_content_consent_chk = QCheckBox(
+            "Allow Document Content Tracking (Watched Folders & Selected Apps Only)"
+        )
+        self.set_content_consent_chk.setChecked(self.config.content_tracking_consent_granted)
+        layout.addWidget(self.set_content_consent_chk)
+
+        apps_hdr = QLabel("Selected Apps for Content Tracking (all running & observed apps shown):")
+        apps_hdr.setStyleSheet("font-weight: bold; margin-top: 6px;")
+        layout.addWidget(apps_hdr)
+
+        filter_row = QHBoxLayout()
+        self.set_app_filter_edit = QLineEdit()
+        self.set_app_filter_edit.setPlaceholderText("Filter apps (e.g., notepad, code, brave)...")
+        self.set_app_filter_edit.textChanged.connect(self._filter_apps_list)
+        filter_row.addWidget(self.set_app_filter_edit)
+        refresh_apps_btn = QPushButton("Refresh Running Apps")
+        refresh_apps_btn.clicked.connect(self._populate_apps_list)
+        filter_row.addWidget(refresh_apps_btn)
+        layout.addLayout(filter_row)
+
+        self.set_apps_list = QListWidget()
+        self.set_apps_list.setMaximumHeight(180)
+        self._populate_apps_list()
+        layout.addWidget(self.set_apps_list)
+
+        add_app_row = QHBoxLayout()
+        self.set_custom_app_edit = QLineEdit()
+        self.set_custom_app_edit.setPlaceholderText("Add custom app executable (e.g., sublime_text.exe)")
+        add_app_row.addWidget(self.set_custom_app_edit)
+        add_app_btn = QPushButton("Add App")
+        add_app_btn.clicked.connect(self._add_content_tracking_app)
+        add_app_row.addWidget(add_app_btn)
+        layout.addLayout(add_app_row)
+
+        note_lbl = QLabel(
+            "Privacy: Exact content is captured only from saved files in Watched Folders or "
+            "authorized editor streams when edited by Selected Apps. Passwords and .env/secret files are excluded."
+        )
+        note_lbl.setWordWrap(True)
+        note_lbl.setStyleSheet("color: #9CA3AF;")
+        layout.addWidget(note_lbl)
+
         btn_row = QHBoxLayout()
         save_btn = QPushButton("Save Settings")
         save_btn.setObjectName("PrimaryBtn")
@@ -600,6 +705,16 @@ class ForensicsMainWindow(QMainWindow):
     def _start_monitoring(self) -> None:
         self.config.keyboard_consent_granted = self.consent_chk.isChecked()
         self.security.set_keyboard_consent(self.consent_chk.isChecked())
+        if self.content_consent_chk.isChecked():
+            if not self._confirm_content_tracking():
+                self.content_consent_chk.blockSignals(True)
+                self.content_consent_chk.setChecked(False)
+                self.content_consent_chk.blockSignals(False)
+                self.config.content_tracking_consent_granted = False
+            else:
+                self.config.content_tracking_consent_granted = True
+        else:
+            self.config.content_tracking_consent_granted = False
         self.monitor.start_monitoring("GLOBAL")
         self.tray_icon.setToolTip("GDFO — Monitoring Active")
         self.refresh_all_views()
@@ -812,11 +927,102 @@ class ForensicsMainWindow(QMainWindow):
                 existing.append(folder)
             self.set_roots_edit.setText(", ".join(existing))
 
+    def _discover_available_apps(self) -> list[str]:
+        """Collect selected, default, previously observed, and currently running Windows apps."""
+        candidates: list[str] = list(self.config.content_tracking_apps) + [
+            "Code.exe",
+            "Cursor.exe",
+            "Antigravity.exe",
+            "Notepad.exe",
+            "notepad++.exe",
+            "devenv.exe",
+            "WINWORD.EXE",
+            "obsidian.exe",
+        ]
+        try:
+            obs_rows = self.db.fetch_all(
+                "SELECT DISTINCT app_name FROM application_usage WHERE app_name IS NOT NULL AND app_name != ''"
+            )
+            candidates.extend(str(r["app_name"]) for r in obs_rows)
+        except Exception:
+            pass
+        try:
+            for proc in psutil.process_iter(["name"]):
+                pname = proc.info.get("name")
+                if pname:
+                    candidates.append(str(pname))
+        except Exception:
+            pass
+
+        excluded = {a.strip().lower() for a in (list(self.security.excluded_apps) + list(self.config.excluded_apps))}
+        seen: dict[str, str] = {}
+        for raw in candidates:
+            name = raw.strip()
+            low = name.lower()
+            if not name or low in excluded or low in seen:
+                continue
+            seen[low] = name
+        selected_low = {a.strip().lower() for a in self.config.content_tracking_apps}
+        return sorted(seen.values(), key=lambda x: (0 if x.lower() in selected_low else 1, x.lower()))
+
+    def _populate_apps_list(self) -> None:
+        checked_low = {a.strip().lower() for a in self.config.content_tracking_apps}
+        for i in range(self.set_apps_list.count()):
+            it = self.set_apps_list.item(i)
+            if it and it.checkState() == Qt.CheckState.Checked:
+                checked_low.add(it.text().strip().lower())
+        self.set_apps_list.clear()
+        for app in self._discover_available_apps():
+            item = QListWidgetItem(app)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(
+                Qt.CheckState.Checked if app.lower() in checked_low else Qt.CheckState.Unchecked
+            )
+            self.set_apps_list.addItem(item)
+        if hasattr(self, "set_app_filter_edit"):
+            self._filter_apps_list(self.set_app_filter_edit.text())
+
+    def _filter_apps_list(self, query: str) -> None:
+        q = query.strip().lower()
+        for i in range(self.set_apps_list.count()):
+            item = self.set_apps_list.item(i)
+            if item is not None:
+                item.setHidden(bool(q) and q not in item.text().lower())
+
+    def _add_content_tracking_app(self) -> None:
+        name = self.set_custom_app_edit.text().strip()
+        if not name:
+            return
+        for i in range(self.set_apps_list.count()):
+            existing = self.set_apps_list.item(i)
+            if existing and existing.text().strip().lower() == name.lower():
+                existing.setCheckState(Qt.CheckState.Checked)
+                self.set_custom_app_edit.clear()
+                return
+        item = QListWidgetItem(name)
+        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+        item.setCheckState(Qt.CheckState.Checked)
+        self.set_apps_list.addItem(item)
+        self.set_custom_app_edit.clear()
+
     def _save_settings(self) -> None:
         roots = [r.strip() for r in self.set_roots_edit.text().split(",") if r.strip()]
         self.config.watched_roots = roots
         self.config.idle_threshold_seconds = self.set_idle_spin.value()
-        self.text_recorder.authorized_roots = [Path(r).resolve() for r in roots]
+        selected_apps: list[str] = []
+        for i in range(self.set_apps_list.count()):
+            item = self.set_apps_list.item(i)
+            if item and item.checkState() == Qt.CheckState.Checked:
+                selected_apps.append(item.text().strip())
+        self.config.content_tracking_apps = selected_apps
+        consent = self.set_content_consent_chk.isChecked()
+        self.config.content_tracking_consent_granted = consent
+        self.content_consent_chk.blockSignals(True)
+        self.content_consent_chk.setChecked(consent)
+        self.content_consent_chk.blockSignals(False)
+        resolved_roots = [Path(r).resolve() for r in roots]
+        self.text_recorder.authorized_roots = resolved_roots
+        self.monitor.text_recorder.authorized_roots = resolved_roots
         WindowsStartupManager().set_startup_enabled(self.set_startup_chk.isChecked())
         self.config.save(AppConfig.resolve_user_config_path())
         QMessageBox.information(self, "Settings Saved", "Configuration saved successfully.")
@@ -838,7 +1044,18 @@ class ForensicsMainWindow(QMainWindow):
     def _refresh_live_views(self) -> None:
         ctx = self.monitor.session_manager.current_session
         state = ctx.state.value if ctx else "IDLE"
-        self.session_status_lbl.setText(f"Session: {state}")
+        if state == "ACTIVE" and self.monitor.keyboard.is_running and not self.monitor.keyboard.is_paused:
+            self.session_status_lbl.setText("MONITORING: ACTIVE (FULL KEYBOARD)")
+            self.session_status_lbl.setStyleSheet("padding: 4px 10px; border-radius: 4px; background-color: #102A1D; color: #86EFAC; font-weight: bold;")
+            self.tray_icon.setToolTip("GDFO — MONITORING ACTIVE (Full Keyboard Metadata)")
+        elif state == "PAUSED":
+            self.session_status_lbl.setText("MONITORING: PAUSED")
+            self.session_status_lbl.setStyleSheet("padding: 4px 10px; border-radius: 4px; background-color: #2A2410; color: #FDE047; font-weight: bold;")
+            self.tray_icon.setToolTip("GDFO — MONITORING PAUSED")
+        else:
+            self.session_status_lbl.setText(f"MONITORING: {state}")
+            self.session_status_lbl.setStyleSheet("padding: 4px 10px; border-radius: 4px; background-color: #1E242E; color: #F87171; font-weight: bold;")
+            self.tray_icon.setToolTip(f"GDFO — {state}")
         self.start_btn.setEnabled(ctx is None)
         self.pause_btn.setEnabled(ctx is not None and state == "ACTIVE")
         self.resume_btn.setEnabled(ctx is not None and state == "PAUSED")

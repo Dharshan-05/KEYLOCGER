@@ -22,6 +22,17 @@ def _set_windows_app_id() -> None:
             pass
 
 
+def _show_startup_error_dialog(message: str) -> None:
+    """Display a user-friendly startup error dialog even if initialization failed early."""
+    try:
+        from PySide6.QtWidgets import QApplication, QMessageBox
+
+        app = QApplication.instance() or QApplication(sys.argv)
+        QMessageBox.critical(None, "GDFO Startup Error", message)
+    except Exception:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="GDFO — Global Digital Forensics & Observation")
     parser.add_argument("--config", default=None, help="Path to config JSON")
@@ -30,44 +41,51 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     _set_windows_app_id()
-    config = AppConfig.load(args.config)
-    logger = setup_logging(config.log_dir)
-    db = ForensicsDatabase(config.database_path)
-
-    # Crash recovery on startup
-    session_mgr = SessionManager(db)
-    recovered = session_mgr.recover_interrupted_sessions()
-    if recovered:
-        logger.warning("Recovered %d interrupted session(s): %s", len(recovered), recovered)
-
-    if args.headless_check:
-        logger.info("Headless check passed. DB=%s", config.database_path)
-        db.close()
-        return 0
-
-    from PySide6.QtGui import QIcon
-    from PySide6.QtWidgets import QApplication, QMessageBox
-    from gdfo.ui.main_window import ForensicsMainWindow
-
-    app = QApplication(sys.argv)
-    icon_path = get_resource_path("assets/gdfo.ico")
-    if icon_path.exists():
-        app.setWindowIcon(QIcon(str(icon_path)))
-
+    logger = None
+    db: ForensicsDatabase | None = None
     try:
+        config = AppConfig.load(args.config)
+        logger = setup_logging(config.log_dir)
+        db = ForensicsDatabase(config.database_path)
+
+        # Crash recovery on startup
+        session_mgr = SessionManager(db)
+        recovered = session_mgr.recover_interrupted_sessions()
+        if recovered:
+            logger.warning("Recovered %d interrupted session(s): %s", len(recovered), recovered)
+
+        if args.headless_check:
+            logger.info("Headless check passed. DB=%s", config.database_path)
+            return 0
+
+        from PySide6.QtGui import QIcon
+        from PySide6.QtWidgets import QApplication
+        from gdfo.ui.main_window import ForensicsMainWindow
+
+        app = QApplication(sys.argv)
+        icon_path = get_resource_path("assets/gdfo.ico")
+        if icon_path.exists():
+            app.setWindowIcon(QIcon(str(icon_path)))
+
         window = ForensicsMainWindow(config, db)
         if not args.minimized:
             window.show()
         else:
             window.hide()
-        exit_code = app.exec()
+        return app.exec()
     except Exception as exc:
-        logger.exception("Fatal startup error: %s", exc)
-        QMessageBox.critical(None, "GDFO Startup Error", f"Failed to start GDFO — Global Digital Forensics & Observation:\n{exc}")
-        exit_code = 1
+        if logger is not None:
+            logger.exception("Fatal startup error: %s", exc)
+        else:
+            sys.stderr.write(f"Fatal startup error: {exc}\n")
+        if not args.headless_check:
+            _show_startup_error_dialog(
+                f"Failed to start GDFO — Global Digital Forensics & Observation:\n\n{exc}"
+            )
+        return 1
     finally:
-        db.close()
-    return exit_code
+        if db is not None:
+            db.close()
 
 
 if __name__ == "__main__":

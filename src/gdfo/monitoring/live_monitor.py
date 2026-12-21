@@ -15,6 +15,12 @@ from gdfo.core.models import ConfidenceStatus
 from gdfo.core.security import SecurityPrivacyManager
 from gdfo.core.time_utils import now_bundle
 from gdfo.db.database import ForensicsDatabase
+from gdfo.monitoring.app_access_manager import (
+    ApplicationAccessManager,
+    PERMISSION_EXACT_TEXT,
+    PERMISSION_FILE,
+    PERMISSION_KEYBOARD,
+)
 from gdfo.monitoring.file_monitor import LiveFileMonitor
 from gdfo.monitoring.keyboard_analytics import KeyboardAnalyticsCollector
 from gdfo.monitoring.session_manager import SessionManager
@@ -42,6 +48,14 @@ class LiveDevelopmentMonitor:
             on_event_persisted=self._on_evidence_persisted,
         )
         self.session_manager = SessionManager(db)
+        self.text_recorder = AuthorizedTextRecorder(
+            db=db,
+            security=security,
+            authorized_roots=config.watched_roots,
+        )
+        self.app_access = ApplicationAccessManager(db=db, security=security)
+        self._current_foreground_app: str = "Unknown"
+        self._current_foreground_exe: str = ""
         self.file_monitor = LiveFileMonitor(
             db=db,
             get_session_id=lambda: (
@@ -50,14 +64,17 @@ class LiveDevelopmentMonitor:
                 else None
             ),
             on_change_callback=self._on_file_change,
+            get_active_app=self.get_current_foreground_app,
+            is_content_tracking_allowed=self.is_content_tracking_allowed,
+            text_recorder=self.text_recorder,
         )
         self.keyboard = KeyboardAnalyticsCollector(
             db=db,
             security=security,
             os_adapter=os_adapter,
             fn_vk_code=config.fn_vk_code,
+            app_filter=self.is_keyboard_tracking_allowed,
         )
-        self.text_recorder = AuthorizedTextRecorder(db=db, security=security)
         self._poll_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._last_app_name: str | None = None
@@ -84,12 +101,59 @@ class LiveDevelopmentMonitor:
     def _on_file_change(self, project_id: str, change_type: str) -> None:
         self._notify_activity(project_id, f"FILE_{change_type}")
 
+    def get_current_foreground_app(self) -> str:
+        """Return the latest observed foreground application name."""
+        win = self.os_adapter.get_active_window()
+        if win is not None and win.process_name:
+            self._current_foreground_app = win.process_name
+            self._current_foreground_exe = win.exe_path
+        return self._current_foreground_app
+
+    def is_keyboard_tracking_allowed(self, app_name: str, exe_path: str = "") -> bool:
+        """Return True if keyboard metadata tracking is authorized globally or for this app."""
+        if not self.security.has_keyboard_consent():
+            return False
+        if self.security.is_app_excluded(app_name):
+            return False
+        explicit = self.app_access.is_permission_enabled(app_name, PERMISSION_KEYBOARD, exe_path)
+        if explicit is not None:
+            return bool(explicit)
+        return bool(self.config.global_keyboard_monitoring_enabled)
+
+    def _has_any_keyboard_target(self) -> bool:
+        if self.config.global_keyboard_monitoring_enabled:
+            return True
+        return any(
+            a["status"] in ("AUTHORIZED", "MONITORING") and a["permissions"].get(PERMISSION_KEYBOARD)
+            for a in self.app_access.list_applications()
+        )
+
+    def is_content_tracking_allowed(self, app_name: str) -> bool:
+        """Return True only when user content consent is granted and app_name is authorized."""
+        if not app_name:
+            return False
+        low = app_name.strip().lower()
+        excluded = {a.strip().lower() for a in (list(self.security.excluded_apps) + list(self.config.excluded_apps))}
+        if low in excluded:
+            return False
+        # Check per-app Access Manager permission first if explicitly configured
+        explicit = self.app_access.is_permission_enabled(app_name, PERMISSION_EXACT_TEXT, self._current_foreground_exe)
+        if explicit is not None:
+            return bool(explicit) and bool(self.config.content_tracking_consent_granted)
+        if not self.config.content_tracking_consent_granted:
+            return False
+        allowed = {a.strip().lower() for a in self.config.content_tracking_apps if a.strip()}
+        return low in allowed
+
     def start_monitoring(self, project_id: str | None = "GLOBAL") -> str:
         """Start a live monitoring session, file watcher, app poller, and instant keyboard tracking."""
         if self.session_manager.current_session is not None:
             return self.session_manager.current_session.session_id
 
         scope_id = project_id or "GLOBAL"
+        self.text_recorder.authorized_roots = [
+            Path(r).resolve() for r in self.config.watched_roots if Path(r).exists()
+        ]
         self.file_monitor._watched_projects.clear()
         for root_str in self.config.watched_roots:
             root_path = Path(root_str)
@@ -113,7 +177,7 @@ class LiveDevelopmentMonitor:
         )
         self.file_monitor.start()
 
-        if self.security.has_keyboard_consent():
+        if self.security.has_keyboard_consent() and self._has_any_keyboard_target():
             self.config.keyboard_enabled = True
             self.keyboard._active_session_id = session_id
             ok, msg = self.keyboard.start()
@@ -159,11 +223,17 @@ class LiveDevelopmentMonitor:
         return ok
 
     def resume_monitoring(self) -> bool:
-        self.keyboard.resume()
         ok = self.session_manager.resume_session()
         if ok and self.session_manager.current_session is not None:
             ctx = self.session_manager.current_session
             ts = now_bundle(include_monotonic=False)
+            if self.security.has_keyboard_consent() and self._has_any_keyboard_target():
+                self.keyboard.resume()
+                ev_type = "KEYBOARD_TRACKING_RESUMED"
+                summary = "Keyboard tracking resumed."
+            else:
+                ev_type = "KEYBOARD_TRACKING_CONSENT_REQUIRED"
+                summary = "Session resumed without keyboard tracking (user authorization required)."
             self.db.insert_event(
                 event_id=f"EVT-{uuid.uuid4().hex[:12].upper()}",
                 project_id=ctx.project_id,
@@ -172,9 +242,9 @@ class LiveDevelopmentMonitor:
                 local_timestamp=ts.local_timestamp,
                 ist_timestamp=ts.ist_timestamp,
                 event_source="KeyboardAnalytics",
-                event_type="KEYBOARD_TRACKING_RESUMED",
+                event_type=ev_type,
                 confidence_status=ConfidenceStatus.VERIFIED.value,
-                summary="Keyboard tracking resumed.",
+                summary=summary,
             )
         return ok
 
@@ -219,7 +289,10 @@ class LiveDevelopmentMonitor:
                 ):
                     self.keyboard.flush(project_id=ctx.project_id, session_id=ctx.session_id)
                     self._last_kb_flush_mono = time.monotonic()
-                if time.monotonic() - self._last_editor_poll_mono >= 5.0:
+                if (
+                    self.config.content_tracking_consent_granted
+                    and time.monotonic() - self._last_editor_poll_mono >= 5.0
+                ):
                     self.text_recorder.ingest_editor_stream(ctx.project_id or "GLOBAL")
                     self._last_editor_poll_mono = time.monotonic()
             self._stop_event.wait(3.0)
@@ -245,7 +318,10 @@ class LiveDevelopmentMonitor:
         self._flush_active_app()
         ts = now_bundle(include_monotonic=False)
         attr_pid, attr_status = self.evidence_engine.attribute_project(window_title=title_redacted)
+        self._current_foreground_app = app_name
+        self._current_foreground_exe = exe_path
         self._last_app_name = app_name
+        self.app_access.touch_application_activity(app_name, exe_path=exe_path, pid=pid, session_id=session_id)
         self._last_app_usage_id = f"APP-{uuid.uuid4().hex[:12].upper()}"
         self._last_app_pid = pid
         self._last_app_exe = exe_path

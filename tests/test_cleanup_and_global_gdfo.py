@@ -105,6 +105,7 @@ def test_06_07_08_09_removed_features_inaccessible_in_ui_and_backend():
         "Session History",
         "Keyboard Analytics",
         "Application Activity",
+        "Application Access Manager",
         "Document Recorder",
         "Exact Text History",
         "Forensic Reports",
@@ -126,8 +127,8 @@ def test_ui_all_8_pages_open_and_clean_branding(tmp_path):
     cfg.database_path = str(tmp_path / "ui.db")
     win = ForensicsMainWindow(cfg, db)
     assert win.windowTitle() == "GDFO — Global Digital Forensics & Observation"
-    assert win.nav_list.count() == 9
-    for idx in range(9):
+    assert win.nav_list.count() == 10
+    for idx in range(10):
         win.nav_list.setCurrentRow(idx)
         assert win.stack.currentIndex() == idx
     win._quitting = True

@@ -83,7 +83,10 @@ def test_01_exact_diff_unicode_tamil_multiline_undo_redo_and_save(tmp_path):
     txt = res.txt_path.read_text(encoding="utf-8")
     assert "Exact Document Text History" in md
     assert "EXACT DOCUMENT TEXT HISTORY" in txt
-    assert "வணக்கம்!" in md and "வணக்கம்!" in txt
+    assert "Reconstructed Document Content" in md
+    assert "RECONSTRUCTED DOCUMENT CONTENT" in txt
+    assert "Hi வணக்கம்!\nLine 2\nLine 3\nSession2" in md
+    assert "Hi வணக்கம்!\nLine 2\nLine 3\nSession2" in txt
     assert res.pdf_path.exists() and res.pdf_path.read_bytes().startswith(b"%PDF-")
     db.close()
 

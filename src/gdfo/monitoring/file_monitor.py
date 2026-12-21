@@ -15,6 +15,7 @@ from gdfo.core.models import ConfidenceStatus
 from gdfo.core.time_utils import now_bundle
 from gdfo.db.database import ForensicsDatabase
 from gdfo.monitoring.document_recorder import ProjectDocumentRecorder
+from gdfo.monitoring.text_recorder import AuthorizedTextRecorder
 
 IGNORED_PARTS = frozenset(
     {
@@ -83,6 +84,9 @@ class _ProjectFileHandler(FileSystemEventHandler):
         project_root: Path,
         get_session_id: Callable[[], str | None],
         on_change_callback: Callable[[str, str], None] | None = None,
+        get_active_app: Callable[[], str] | None = None,
+        is_content_tracking_allowed: Callable[[str], bool] | None = None,
+        text_recorder: AuthorizedTextRecorder | None = None,
     ) -> None:
         super().__init__()
         self.db = db
@@ -90,6 +94,9 @@ class _ProjectFileHandler(FileSystemEventHandler):
         self.project_root = project_root.resolve()
         self.get_session_id = get_session_id
         self.on_change_callback = on_change_callback
+        self.get_active_app = get_active_app
+        self.is_content_tracking_allowed = is_content_tracking_allowed
+        self.text_recorder = text_recorder
         self.document_recorder = ProjectDocumentRecorder(db)
         self._last_event_mono: dict[tuple[str, str], float] = {}
         self._last_hashes: dict[str, str] = {}
@@ -184,12 +191,44 @@ class _ProjectFileHandler(FileSystemEventHandler):
             payload={"file_path": str(path), "category": category, "sha256": sha256},
         )
         if change_type in ("CREATED", "MODIFIED"):
-            self.document_recorder.record_file_snapshot(
-                project_id=self.project_id,
-                file_path=path,
-                session_id=session_id,
-                change_type=change_type,
+            active_app = self.get_active_app() if self.get_active_app else "Unknown"
+            content_allowed = (
+                True
+                if self.is_content_tracking_allowed is None
+                else bool(self.is_content_tracking_allowed(active_app))
             )
+            if content_allowed:
+                prev_row = self.db.fetch_one(
+                    """
+                    SELECT content_text FROM document_snapshots
+                    WHERE project_id = ? AND file_path = ?
+                    ORDER BY version DESC LIMIT 1
+                    """,
+                    (self.project_id, norm_p),
+                )
+                prev_text = str(prev_row["content_text"]) if prev_row else ""
+                snap = self.document_recorder.record_file_snapshot(
+                    project_id=self.project_id,
+                    file_path=path,
+                    session_id=session_id,
+                    change_type=change_type,
+                )
+                if snap is not None and self.text_recorder is not None:
+                    snap_row = self.db.fetch_one(
+                        "SELECT content_text FROM document_snapshots WHERE snapshot_id = ?",
+                        (snap.snapshot_id,),
+                    )
+                    if snap_row is not None:
+                        new_text = str(snap_row["content_text"])
+                        self.text_recorder.record_document_diff(
+                            project_id=self.project_id,
+                            file_path=path,
+                            before_text=prev_text,
+                            after_text=new_text,
+                            editor_name=active_app or "WatchedFolder",
+                            session_id=session_id,
+                            is_unsaved=False,
+                        )
         if self.on_change_callback:
             self.on_change_callback(self.project_id, str(path))
 
@@ -202,10 +241,16 @@ class LiveFileMonitor:
         db: ForensicsDatabase,
         get_session_id: Callable[[], str | None],
         on_change_callback: Callable[[str, str], None] | None = None,
+        get_active_app: Callable[[], str] | None = None,
+        is_content_tracking_allowed: Callable[[str], bool] | None = None,
+        text_recorder: AuthorizedTextRecorder | None = None,
     ) -> None:
         self.db = db
         self.get_session_id = get_session_id
         self.on_change_callback = on_change_callback
+        self.get_active_app = get_active_app
+        self.is_content_tracking_allowed = is_content_tracking_allowed
+        self.text_recorder = text_recorder
         self._observer: Observer | None = None
         self._watched_projects: dict[str, Path] = {}
 
@@ -226,6 +271,9 @@ class LiveFileMonitor:
                     project_root=root,
                     get_session_id=self.get_session_id,
                     on_change_callback=self.on_change_callback,
+                    get_active_app=self.get_active_app,
+                    is_content_tracking_allowed=self.is_content_tracking_allowed,
+                    text_recorder=self.text_recorder,
                 )
                 observer.schedule(handler, str(root), recursive=True)
         observer.start()

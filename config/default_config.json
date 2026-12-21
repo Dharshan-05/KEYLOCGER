@@ -1,5 +1,5 @@
 {
-  "app_name": "GDFO — Global Digital Forensics & Observation",
+  "app_name": "GDFO \u2014 Global Digital Forensics & Observation",
   "version": "0.2.0",
   "database_path": "data\\forensics.db",
   "log_dir": "logs",
@@ -25,7 +25,21 @@
   "keyboard_analytics": {
     "enabled": true,
     "consent_granted": true,
-    "aggregate_interval_seconds": 60
+    "global_monitoring_enabled": true,
+    "aggregate_interval_seconds": 60,
+    "fn_vk_code": null
+  },
+  "content_tracking": {
+    "consent_granted": true,
+    "selected_apps": [
+      "Antigravity.exe",
+      "Code.exe",
+      "Cursor.exe",
+      "devenv.exe",
+      "notepad++.exe",
+      "notepad.exe",
+      "brave.exe"
+    ]
   },
   "reporting": {
     "report_dir_name": "FORENSIC_REPORTS",

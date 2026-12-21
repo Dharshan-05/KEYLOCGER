@@ -11,7 +11,7 @@ import winreg
 from pathlib import Path
 
 APP_NAME = "GDFO — Global Digital Forensics & Observation"
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.1"
 PUBLISHER = "GDFO Forensics"
 UNINSTALL_REG = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\GDFO"
 RUN_REG = r"Software\Microsoft\Windows\CurrentVersion\Run"

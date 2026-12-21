@@ -15,7 +15,7 @@ class AppConfig:
     """Application configuration."""
 
     app_name: str = "GDFO — Global Digital Forensics & Observation"
-    version: str = "0.2.0"
+    version: str = "0.3.1"
     database_path: str = "data/forensics.db"
     log_dir: str = "logs"
     watched_roots: list[str] = field(default_factory=list)
@@ -34,8 +34,20 @@ class AppConfig:
     retention_days: int = 365
     keyboard_enabled: bool = False
     keyboard_consent_granted: bool = False
+    global_keyboard_monitoring_enabled: bool = True
     keyboard_aggregate_interval_seconds: int = 60
     fn_vk_code: int | None = None
+    content_tracking_consent_granted: bool = False
+    content_tracking_apps: list[str] = field(
+        default_factory=lambda: [
+            "Code.exe",
+            "Cursor.exe",
+            "Antigravity.exe",
+            "notepad.exe",
+            "notepad++.exe",
+            "devenv.exe",
+        ]
+    )
     report_dir_name: str = "FORENSIC_REPORTS"
     include_markdown_companion: bool = True
     include_json_evidence: bool = True
@@ -84,6 +96,7 @@ class AppConfig:
 
         raw: dict[str, Any] = json.loads(cfg_path.read_text(encoding="utf-8"))
         kb = raw.get("keyboard_analytics", {})
+        ct = raw.get("content_tracking", {})
         rep = raw.get("reporting", {})
         sec = raw.get("security", {})
 
@@ -106,8 +119,11 @@ class AppConfig:
             retention_days=int(raw.get("retention_days", 365)),
             keyboard_enabled=bool(kb.get("enabled", False)),
             keyboard_consent_granted=bool(kb.get("consent_granted", False)),
+            global_keyboard_monitoring_enabled=bool(kb.get("global_monitoring_enabled", True)),
             keyboard_aggregate_interval_seconds=int(kb.get("aggregate_interval_seconds", 60)),
             fn_vk_code=int(kb["fn_vk_code"]) if kb.get("fn_vk_code") is not None else None,
+            content_tracking_consent_granted=bool(ct.get("consent_granted", False)),
+            content_tracking_apps=list(ct.get("selected_apps", cls().content_tracking_apps)),
             report_dir_name=rep.get("report_dir_name", "FORENSIC_REPORTS"),
             include_markdown_companion=bool(rep.get("include_markdown_companion", True)),
             include_json_evidence=bool(rep.get("include_json_evidence", True)),
@@ -130,8 +146,13 @@ class AppConfig:
             "keyboard_analytics": {
                 "enabled": self.keyboard_enabled,
                 "consent_granted": self.keyboard_consent_granted,
+                "global_monitoring_enabled": self.global_keyboard_monitoring_enabled,
                 "aggregate_interval_seconds": self.keyboard_aggregate_interval_seconds,
                 "fn_vk_code": self.fn_vk_code,
+            },
+            "content_tracking": {
+                "consent_granted": self.content_tracking_consent_granted,
+                "selected_apps": self.content_tracking_apps,
             },
             "reporting": {
                 "report_dir_name": self.report_dir_name,

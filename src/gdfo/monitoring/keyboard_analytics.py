@@ -204,12 +204,14 @@ class KeyboardAnalyticsCollector:
         os_adapter: BaseOSAdapter,
         enable_os_hook: bool = True,
         fn_vk_code: int | None = None,
+        app_filter: Callable[[str, str], bool] | None = None,
     ) -> None:
         self.db = db
         self.security = security
         self.os_adapter = os_adapter
         self.enable_os_hook = enable_os_hook
         self.fn_vk_code = fn_vk_code
+        self.app_filter = app_filter
         self.fn_detectable, self.fn_status_text = detect_fn_hardware_capability(fn_vk_code)
         self._logger = logging.getLogger("gdfo.keyboard")
         self._evidence_engine = EvidenceEngine(db)
@@ -422,10 +424,16 @@ class KeyboardAnalyticsCollector:
                 self._logger.info("First WH_KEYBOARD_LL callback event received by consumer worker.")
             if now_m - self._cached_app_ts > 0.25:
                 win = self.os_adapter.get_active_window()
-                self._cached_app = win.process_name if win else "desktop"
-                self._cached_exe = win.exe_path if win else ""
-                self._cached_pid = win.pid if win else None
-                self._cached_title = win.window_title_redacted if win else ""
+                if win and win.process_name and win.pid and win.exe_path:
+                    self._cached_app = win.process_name
+                    self._cached_exe = win.exe_path
+                    self._cached_pid = win.pid
+                    self._cached_title = win.window_title_redacted
+                else:
+                    self._cached_app = "UNKNOWN"
+                    self._cached_exe = ""
+                    self._cached_pid = None
+                    self._cached_title = ""
                 self._cached_app_ts = now_m
             self.record_key_event(
                 vk,
@@ -548,9 +556,13 @@ class KeyboardAnalyticsCollector:
         is_extended: bool = False,
     ) -> bool:
         """Process a single system-wide key down/up event into aggregate counters only (no raw text)."""
+        if not app_name or app_name.strip().lower() in ("", "desktop"):
+            app_name = "UNKNOWN"
         if not self._running or self._paused:
             return False
         if not self.security.has_keyboard_consent():
+            return False
+        if self.app_filter is not None and not self.app_filter(app_name, exe_path):
             return False
 
         # Suspend collection in excluded apps or detectable credential/security contexts

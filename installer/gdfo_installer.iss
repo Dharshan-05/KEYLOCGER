@@ -1,7 +1,7 @@
 ; Optional Inno Setup 6 script for CI/CD environments with ISCC.exe
 [Setup]
 AppName=GDFO — Global Digital Forensics & Observation
-AppVersion=0.2.0
+AppVersion=0.3.1
 AppPublisher=GDFO Forensics
 DefaultDirName={autopf}\GDFO
 DefaultGroupName=GDFO — Global Digital Forensics & Observation

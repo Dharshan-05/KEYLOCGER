@@ -452,16 +452,44 @@ class ConsolidatedPDFGenerator:
             col_widths=[180, 90, 200],
         )
 
-        # 3. Monitoring Scope & System Environment
+        # 3. Monitoring Scope & System Environment (+ Application Discovery & Authorization Summary)
         roots_disp = ", ".join(watched_roots or []) or "None configured"
+        try:
+            reg_apps = self.db.fetch_all("SELECT * FROM application_registry ORDER BY LOWER(application_name) ASC")
+            auth_hist = self.db.fetch_all(
+                """
+                SELECT e.*, r.executable_name FROM application_monitoring_events e
+                JOIN application_registry r ON r.application_id = e.application_id
+                ORDER BY e.timestamp DESC LIMIT 30
+                """
+            )
+        except Exception:
+            reg_apps = []
+            auth_hist = []
+
+        app_reg_tbl = [["Application", "Executable", "Status", "Publisher", "Running"]]
+        for ra in reg_apps[:40]:
+            app_reg_tbl.append([
+                str(ra.get("application_name") or "-"),
+                str(ra.get("executable_name") or "-"),
+                str(ra.get("status") or "DISCOVERED"),
+                str(ra.get("publisher") or "UNKNOWN"),
+                "Yes" if ra.get("is_running") else "No",
+            ])
+        if len(app_reg_tbl) == 1:
+            app_reg_tbl.append(["-", "-", "NO APPLICATIONS REGISTERED", "-", "-"])
+
         add_section(
             3,
-            "Monitoring Scope & System Environment",
+            "Monitoring Scope, Application Discovery & Authorization",
             [
                 f"Operating System: {platform.system()} {platform.release()} ({platform.machine()})",
                 f"Scope Identity: {scope_name} ({scope_id}) | Output Directory: {report_dir}",
                 f"Watched Folders: {roots_disp}",
+                f"Registered Applications: {len(reg_apps)} | Authorization Audit Events: {len(auth_hist)}",
             ],
+            app_reg_tbl,
+            [110, 100, 80, 120, 60],
         )
 
         # 4. Session Start/Stop History
@@ -585,7 +613,7 @@ class ConsolidatedPDFGenerator:
             reconstructed_docs.append((fp, r_text, r_complete, r_note))
 
         doc_txt_tbl = [["Seq", "IST Timestamp", "File", "Editor", "Action", "State", "Inserted / Deleted"]]
-        for te in doc_text_events[:50]:
+        for te in doc_text_events:
             content_disp = te["inserted_text"] if te["inserted_text"] else (f"[DEL] {te['deleted_text']}" if te["deleted_text"] else "(saved)")
             doc_txt_tbl.append([str(te.get("sequence_no") or 0), te["ist_timestamp"], Path(te["file_path"]).name, te["editor_name"], te["action"], "UNSAVED" if te["is_unsaved"] else "SAVED", content_disp])
         if len(doc_txt_tbl) == 1:
@@ -594,7 +622,7 @@ class ConsolidatedPDFGenerator:
             f"Availability: {availability['document_text']} | Total Text Events: {len(doc_text_events)}",
             "No authorized document text events recorded." if not doc_text_events else "Authorized GDFO editor & document text events recorded with secret redaction.",
         ]
-        for fp, r_text, r_complete, r_note in reconstructed_docs[:10]:
+        for fp, r_text, r_complete, r_note in reconstructed_docs:
             sec10_paras.append(f"Document: {fp} | {r_note}")
             if not r_complete:
                 sec10_paras.append("Limitation: Incomplete edit history; partial reconstruction shown.")
@@ -615,16 +643,29 @@ class ConsolidatedPDFGenerator:
             snap_tbl.append(["-", "No document snapshots recorded.", "-", "-", "-"])
         add_section(11, "Document Version Snapshots & Activity Notes", [f"Availability: {availability['document_snapshots']}"], snap_tbl, [95, 195, 60, 45, 75])
 
-        # 12. Privacy Exclusions & Security Safeguards
+        # 12. Privacy Exclusions, Integration Availability & Security Safeguards
         excl_disp = ", ".join(excluded_apps or ["1password.exe", "bitwarden.exe", "keepass.exe", "keepassxc.exe"])
+        auth_hist_tbl = [["Timestamp (UTC)", "Executable", "Event Type", "Metadata"]]
+        for ah in auth_hist[:25]:
+            auth_hist_tbl.append([
+                str(ah.get("timestamp") or "-"),
+                str(ah.get("executable_name") or "-"),
+                str(ah.get("event_type") or "-"),
+                str(ah.get("metadata_json") or "{}")[:80],
+            ])
+        if len(auth_hist_tbl) == 1:
+            auth_hist_tbl.append(["-", "-", "NO AUTHORIZATION EVENTS RECORDED", "-"])
+
         add_section(
             12,
-            "Privacy Exclusions & Security Safeguards",
+            "Privacy Exclusions, Integration Availability & Authorization History",
             [
                 "Global keyboard tracking captures aggregate metadata only (key identity, counts, categories, shortcuts, hold duration). Raw typed text, passwords, clipboard contents, and private messages are NEVER captured globally.",
                 f"Excluded Sensitive Applications: {excl_disp}",
-                "Document text recording is strictly limited to explicitly authorized documents/workspaces and scrubbed for secrets before persistence.",
+                "Document text recording is strictly limited to explicitly authorized documents/workspaces and supported editor integrations. Unsupported apps display 'Exact Text Recording: Integration unavailable.'",
             ],
+            auth_hist_tbl,
+            [125, 95, 110, 140],
         )
 
         # 13. Evidence References & Confidence Assessment
@@ -695,9 +736,12 @@ class ConsolidatedPDFGenerator:
                     app_kb_totals=app_kb_totals,
                     file_rows=file_rows,
                     doc_text_events=doc_text_events,
+                    reconstructed_docs=reconstructed_docs,
                     doc_snapshots=doc_snapshots,
                     timeline=timeline,
                     recon_res=recon_res,
+                    reg_apps=reg_apps,
+                    auth_hist=auth_hist,
                 )
                 tmp_md.write_text(md_content, encoding="utf-8")
 
@@ -718,8 +762,11 @@ class ConsolidatedPDFGenerator:
                 seen_apps=seen_apps,
                 app_kb_totals=app_kb_totals,
                 doc_text_events=doc_text_events,
+                reconstructed_docs=reconstructed_docs,
                 timeline=timeline,
                 recon_res=recon_res,
+                reg_apps=reg_apps,
+                auth_hist=auth_hist,
             )
             tmp_txt.write_text(txt_content, encoding="utf-8")
 
@@ -879,9 +926,12 @@ class ConsolidatedPDFGenerator:
         app_kb_totals: dict[str, int],
         file_rows: list[dict[str, Any]],
         doc_text_events: list[dict[str, Any]],
+        reconstructed_docs: list[tuple[str, str, bool, str]],
         doc_snapshots: list[dict[str, Any]],
         timeline: list[Any],
         recon_res: Any,
+        reg_apps: list[dict[str, Any]] | None = None,
+        auth_hist: list[dict[str, Any]] | None = None,
     ) -> str:
         sess_lines = "\n".join(
             f"| {s['session_id']} | {s['state']} ({s['duration_label']}) | {s['start_utc']} | {s['start_ist']} | {s['effective_active_seconds']:.1f}s |"
@@ -898,8 +948,12 @@ class ConsolidatedPDFGenerator:
         file_lines = "\n".join(f"| {f['ist_timestamp']} | {f['change_type']} | {f['file_category']} | {f['file_path']} |" for f in file_rows[:50]) or "| (none) | - | - | No file changes recorded. |"
         doc_txt_lines = "\n".join(
             f"| {te.get('sequence_no') or 0} | {te['ist_timestamp']} | {Path(te['file_path']).name} | {te['editor_name']} | {te['action']} | {'UNSAVED' if te['is_unsaved'] else 'SAVED'} | {(te['inserted_text'] or te['deleted_text'] or '(saved)').replace(chr(10), ' ')} |"
-            for te in doc_text_events[:50]
+            for te in doc_text_events
         ) or "| - | (none) | - | - | - | - | No authorized document text events recorded. |"
+        reconstructed_md_block = "\n".join(
+            f"- **{fp}** ({note}):\n```text\n{r_text}\n```"
+            for fp, r_text, _complete, note in reconstructed_docs
+        ) or "- No authorized document text events recorded."
         tl_lines = "\n".join(
             f"| {e.utc_timestamp} | {e.ist_timestamp} | {e.event_source} | {e.event_type} | {e.confidence_status} | {e.summary} |"
             for e in timeline[:80]
@@ -971,6 +1025,10 @@ class ConsolidatedPDFGenerator:
                 "",
                 "## 7. Exact Document Text History",
                 f"- **Availability:** {availability['document_text']}",
+                "### Reconstructed Document Content",
+                reconstructed_md_block,
+                "",
+                "### Recorded Editing Events",
                 "| Seq | IST | File | Editor | Action | State | Content / Deleted |",
                 "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
                 doc_txt_lines,
@@ -983,6 +1041,10 @@ class ConsolidatedPDFGenerator:
                 "## 9. Reconciliation & Integrity",
                 f"- **Reconciliation Passed:** {recon_res.passed}",
                 f"- **Errors:** {'; '.join(recon_res.errors) or 'None'}",
+                "",
+                "### Application Discovery & Authorization History",
+                f"- **Registered Applications:** {len(reg_apps or [])}",
+                f"- **Authorization Audit Events:** {len(auth_hist or [])}",
                 "",
             ]
         )
@@ -1006,8 +1068,11 @@ class ConsolidatedPDFGenerator:
         seen_apps: dict[str, dict[str, Any]],
         app_kb_totals: dict[str, int],
         doc_text_events: list[dict[str, Any]],
+        reconstructed_docs: list[tuple[str, str, bool, str]],
         timeline: list[Any],
         recon_res: Any,
+        reg_apps: list[dict[str, Any]] | None = None,
+        auth_hist: list[dict[str, Any]] | None = None,
     ) -> str:
         app_txt_lines = "\n".join(
             f"- {an}: intervals={info['intervals']}, duration="
@@ -1051,10 +1116,23 @@ class ConsolidatedPDFGenerator:
                 "APPLICATION ACTIVITY",
                 app_txt_lines,
                 "",
+                "APPLICATION DISCOVERY & AUTHORIZATION",
+                "\n".join(
+                    f"- {ra.get('executable_name')} | status={ra.get('status')} | publisher={ra.get('publisher', 'UNKNOWN')}"
+                    for ra in (reg_apps or [])[:40]
+                ) or "- (none registered)",
+                f"Authorization Audit Events: {len(auth_hist or [])}",
+                "",
                 "EXACT DOCUMENT TEXT HISTORY",
                 "\n".join(
                     f"- #{te.get('sequence_no') or 0} | {te['ist_timestamp']} | {Path(te['file_path']).name} | {te['action']} | {te['inserted_text'] or te['deleted_text'] or '(saved)'}"
-                    for te in doc_text_events[:50]
+                    for te in doc_text_events
+                ) or "No authorized document text events recorded.",
+                "",
+                "RECONSTRUCTED DOCUMENT CONTENT",
+                "\n".join(
+                    f"Document: {fp} ({note})\n{r_text}"
+                    for fp, r_text, _complete, note in reconstructed_docs
                 ) or "No authorized document text events recorded.",
                 "",
                 "FORENSIC TIMELINE",

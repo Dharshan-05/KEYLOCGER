@@ -733,6 +733,51 @@ MIGRATIONS: list[Migration] = [
         CREATE INDEX IF NOT EXISTS idx_doc_text_events_file_seq ON document_text_events(file_path, sequence_no, utc_timestamp);
         """,
     ),
+    Migration(
+        version=11,
+        name="application_access_manager_v03",
+        sql="""
+        CREATE TABLE IF NOT EXISTS application_registry (
+            application_id TEXT PRIMARY KEY,
+            application_name TEXT NOT NULL,
+            executable_name TEXT NOT NULL,
+            executable_path TEXT NOT NULL UNIQUE,
+            publisher TEXT NOT NULL DEFAULT 'UNKNOWN',
+            file_identity TEXT NOT NULL DEFAULT '',
+            is_running INTEGER NOT NULL DEFAULT 0,
+            last_pid INTEGER,
+            integration_capabilities_json TEXT NOT NULL DEFAULT '{}',
+            status TEXT NOT NULL DEFAULT 'DISCOVERED' CHECK (status IN ('DISCOVERED', 'SELECTED', 'AUTHORIZED', 'MONITORING', 'PAUSED', 'REVOKED')),
+            discovered_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL,
+            last_monitored_at TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS application_authorizations (
+            authorization_id TEXT PRIMARY KEY,
+            application_id TEXT NOT NULL REFERENCES application_registry(application_id) ON DELETE CASCADE,
+            permission_type TEXT NOT NULL CHECK (permission_type IN ('ACTIVITY_MONITORING', 'KEYBOARD_METADATA', 'EXACT_DOCUMENT_TEXT', 'FILE_ACTIVITY')),
+            enabled INTEGER NOT NULL DEFAULT 0,
+            authorized_at TEXT,
+            revoked_at TEXT,
+            configuration_version INTEGER NOT NULL DEFAULT 1,
+            UNIQUE(application_id, permission_type)
+        );
+
+        CREATE TABLE IF NOT EXISTS application_monitoring_events (
+            event_id TEXT PRIMARY KEY,
+            application_id TEXT NOT NULL REFERENCES application_registry(application_id) ON DELETE CASCADE,
+            session_id TEXT REFERENCES sessions(session_id) ON DELETE SET NULL,
+            event_type TEXT NOT NULL,
+            timestamp TEXT NOT NULL,
+            metadata_json TEXT NOT NULL DEFAULT '{}'
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_app_reg_exe_name ON application_registry(executable_name);
+        CREATE INDEX IF NOT EXISTS idx_app_auth_app_perm ON application_authorizations(application_id, permission_type);
+        CREATE INDEX IF NOT EXISTS idx_app_mon_events_app_ts ON application_monitoring_events(application_id, timestamp);
+        """,
+    ),
 ]
 
 
@@ -760,7 +805,19 @@ def apply_migrations(conn: sqlite3.Connection) -> list[int]:
         if migration.version in (9, 10):
             conn.execute("PRAGMA foreign_keys = OFF;")
         with conn:
-            conn.executescript(migration.sql)
+            buffer = ""
+            for line in migration.sql.splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("--"):
+                    continue
+                buffer += line + "\n"
+                if sqlite3.complete_statement(buffer):
+                    stmt = buffer.strip()
+                    if stmt:
+                        conn.execute(stmt)
+                    buffer = ""
+            if buffer.strip():
+                conn.execute(buffer.strip())
             conn.execute(
                 "INSERT INTO schema_migrations (version, name, applied_at_utc) VALUES (?, ?, datetime('now'))",
                 (migration.version, migration.name),

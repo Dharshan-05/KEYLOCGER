@@ -10,6 +10,9 @@ hiddenimports = [
     "gdfo",
     "gdfo.adapters.windows",
     "gdfo.adapters.windows_startup",
+    "gdfo.monitoring.app_access_manager",
+    "gdfo.ui.app_access_page",
+    "psutil",
     "tzdata",
     "zoneinfo",
 ]
