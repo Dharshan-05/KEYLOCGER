@@ -1,0 +1,145 @@
+"""Configuration loader and persistence for GDFO — Global Digital Forensics & Observation."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from gdfo.core.paths import get_persistent_data_dir, get_resource_path, is_frozen
+
+
+@dataclass
+class AppConfig:
+    """Application configuration."""
+
+    app_name: str = "GDFO — Global Digital Forensics & Observation"
+    version: str = "0.2.0"
+    database_path: str = "data/forensics.db"
+    log_dir: str = "logs"
+    watched_roots: list[str] = field(default_factory=list)
+    approved_dev_apps: list[str] = field(
+        default_factory=lambda: [
+            "Code.exe",
+            "chrome.exe",
+            "msedge.exe",
+            "notepad.exe",
+            "explorer.exe",
+            "WindowsTerminal.exe",
+            "pwsh.exe",
+        ]
+    )
+    idle_threshold_seconds: int = 300
+    retention_days: int = 365
+    keyboard_enabled: bool = False
+    keyboard_consent_granted: bool = False
+    keyboard_aggregate_interval_seconds: int = 60
+    fn_vk_code: int | None = None
+    report_dir_name: str = "FORENSIC_REPORTS"
+    include_markdown_companion: bool = True
+    include_json_evidence: bool = True
+    scan_reports_for_secrets: bool = True
+    excluded_apps: list[str] = field(
+        default_factory=lambda: [
+            "1password.exe",
+            "bitwarden.exe",
+            "keepass.exe",
+            "keepassxc.exe",
+        ]
+    )
+
+    @staticmethod
+    def resolve_user_config_path() -> Path:
+        if is_frozen():
+            return get_persistent_data_dir() / "config" / "user_config.json"
+        return Path("config/default_config.json")
+
+    @classmethod
+    def load(cls, path: Path | str | None = None) -> AppConfig:
+        """Load configuration from JSON file, falling back to bundled defaults."""
+        data_root = get_persistent_data_dir()
+        if path is None:
+            user_cfg = cls.resolve_user_config_path()
+            if user_cfg.exists():
+                path = user_cfg
+            else:
+                bundled = get_resource_path("config/default_config.json")
+                if bundled.exists():
+                    path = bundled
+                else:
+                    cfg = cls()
+                    if is_frozen():
+                        cfg.database_path = str(data_root / "data" / "forensics.db")
+                        cfg.log_dir = str(data_root / "logs")
+                    return cfg
+
+        cfg_path = Path(path)
+        if not cfg_path.exists():
+            cfg = cls()
+            if is_frozen():
+                cfg.database_path = str(data_root / "data" / "forensics.db")
+                cfg.log_dir = str(data_root / "logs")
+            return cfg
+
+        raw: dict[str, Any] = json.loads(cfg_path.read_text(encoding="utf-8"))
+        kb = raw.get("keyboard_analytics", {})
+        rep = raw.get("reporting", {})
+        sec = raw.get("security", {})
+
+        db_raw = Path(raw.get("database_path", "data/forensics.db"))
+        log_raw = Path(raw.get("log_dir", "logs"))
+        if is_frozen():
+            if not db_raw.is_absolute():
+                db_raw = data_root / db_raw
+            if not log_raw.is_absolute():
+                log_raw = data_root / log_raw
+
+        return cls(
+            app_name=raw.get("app_name", cls.app_name),
+            version=raw.get("version", cls.version),
+            database_path=str(db_raw),
+            log_dir=str(log_raw),
+            watched_roots=list(raw.get("watched_roots", [])),
+            approved_dev_apps=list(raw.get("approved_dev_apps", cls().approved_dev_apps)),
+            idle_threshold_seconds=int(raw.get("idle_threshold_seconds", 300)),
+            retention_days=int(raw.get("retention_days", 365)),
+            keyboard_enabled=bool(kb.get("enabled", False)),
+            keyboard_consent_granted=bool(kb.get("consent_granted", False)),
+            keyboard_aggregate_interval_seconds=int(kb.get("aggregate_interval_seconds", 60)),
+            fn_vk_code=int(kb["fn_vk_code"]) if kb.get("fn_vk_code") is not None else None,
+            report_dir_name=rep.get("report_dir_name", "FORENSIC_REPORTS"),
+            include_markdown_companion=bool(rep.get("include_markdown_companion", True)),
+            include_json_evidence=bool(rep.get("include_json_evidence", True)),
+            scan_reports_for_secrets=bool(sec.get("scan_reports_for_secrets", True)),
+        )
+
+    def save(self, path: Path | str) -> None:
+        """Persist configuration to a JSON file."""
+        cfg_path = Path(path)
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "app_name": self.app_name,
+            "version": self.version,
+            "database_path": self.database_path,
+            "log_dir": self.log_dir,
+            "watched_roots": self.watched_roots,
+            "approved_dev_apps": self.approved_dev_apps,
+            "idle_threshold_seconds": self.idle_threshold_seconds,
+            "retention_days": self.retention_days,
+            "keyboard_analytics": {
+                "enabled": self.keyboard_enabled,
+                "consent_granted": self.keyboard_consent_granted,
+                "aggregate_interval_seconds": self.keyboard_aggregate_interval_seconds,
+                "fn_vk_code": self.fn_vk_code,
+            },
+            "reporting": {
+                "report_dir_name": self.report_dir_name,
+                "include_markdown_companion": self.include_markdown_companion,
+                "include_json_evidence": self.include_json_evidence,
+            },
+            "security": {
+                "scan_reports_for_secrets": self.scan_reports_for_secrets,
+            },
+        }
+        cfg_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")

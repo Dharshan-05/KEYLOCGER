@@ -1,0 +1,9 @@
+# Known Limitations
+
+1. **Primary OS Target**: Live foreground window tracking, OS idle detection, and consented keyboard hook support are implemented for Windows 10/11. macOS and Linux adapters report these live capabilities as unsupported rather than fabricating telemetry.
+2. **Historical Evidence Boundaries**: Investigating pre-existing repositories reconstructs Git commits, diffs, logs, and engine metadata, but cannot recover historical keyboard analytics, terminal exit codes, or AI prompts that were not logged at the time.
+3. **Crash Recovery Timestamps**: Sessions interrupted by an unexpected shutdown are marked `INTERRUPTED` with `timestamp_uncertain = 1` instead of inventing an exact stop timestamp.
+4. **AI & IDE Integrations**: AI-assisted activity and IDE events are ingested only from explicit authorized exports/hooks and are never inferred from code similarity alone.
+5. **Windows Keyboard Hook Privilege & UIPI Boundaries**: The `WH_KEYBOARD_LL` hook runs in standard user mode without administrator privileges for normal desktop applications, but Windows UIPI blocks low-level hooks from receiving keystrokes sent to elevated (Administrator) windows unless GDFO is also run at matching privilege.
+6. **Credential Context Detection**: `WH_KEYBOARD_LL` does not expose per-field `ES_PASSWORD` / UIAutomation properties directly; GDFO suspends collection on detectable credential/security processes (`1Password.exe`, `Bitwarden.exe`, `KeePass.exe`, `CredentialUIBroker.exe`, `LockApp.exe`, `LogonUI.exe`, `consent.exe`) and credential-related window titles (`password`, `sign in`, `log in`, `unlock`, `2fa`, `otp`), and never captures raw text or keystroke sequences.
+7. **Headless / Non-Interactive Sessions**: `SendInput` / `keybd_event` injection from non-interactive background shells returns `0` on Windows; live `WH_KEYBOARD_LL` keystroke delivery requires an interactive user desktop session.

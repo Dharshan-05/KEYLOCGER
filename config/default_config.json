@@ -1,0 +1,38 @@
+{
+  "app_name": "GDFO — Global Digital Forensics & Observation",
+  "version": "0.2.0",
+  "database_path": "data\\forensics.db",
+  "log_dir": "logs",
+  "watched_roots": [
+    "D:\\KEYLOGGER TEST"
+  ],
+  "approved_dev_apps": [
+    "Code.exe",
+    "devenv.exe",
+    "Unity.exe",
+    "Godot",
+    "UnrealEditor.exe",
+    "pycharm64.exe",
+    "rider64.exe",
+    "WindowsTerminal.exe",
+    "pwsh.exe",
+    "powershell.exe",
+    "cmd.exe",
+    "python.exe"
+  ],
+  "idle_threshold_seconds": 300,
+  "retention_days": 365,
+  "keyboard_analytics": {
+    "enabled": true,
+    "consent_granted": true,
+    "aggregate_interval_seconds": 60
+  },
+  "reporting": {
+    "report_dir_name": "FORENSIC_REPORTS",
+    "include_markdown_companion": true,
+    "include_json_evidence": true
+  },
+  "security": {
+    "scan_reports_for_secrets": true
+  }
+}
