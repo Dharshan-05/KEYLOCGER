@@ -317,6 +317,17 @@ class KeyboardAnalyticsCollector:
                 "last_activity_ist": self._last_activity_ist,
                 "fn_detectable": self.fn_detectable,
                 "fn_status_text": self.fn_status_text,
+                "app_live_rows": [
+                    [
+                        app_n,
+                        self._last_activity_ist or "-",
+                        str(cnt),
+                        f"{round(cnt / elapsed_min, 1):.1f}",
+                        "-",
+                        "{}",
+                    ]
+                    for app_n, cnt in sorted(self._session_app_counts.items(), key=lambda x: x[1], reverse=True)
+                ],
             }
 
     def start(self) -> tuple[bool, str]:
@@ -422,7 +433,7 @@ class KeyboardAnalyticsCollector:
                 self._callback_seen = True
                 self._collector_health = "HEALTHY (RECEIVING_EVENTS)"
                 self._logger.info("First WH_KEYBOARD_LL callback event received by consumer worker.")
-            if now_m - self._cached_app_ts > 0.25:
+            if now_m - self._cached_app_ts > 0.05:
                 win = self.os_adapter.get_active_window()
                 if win and win.process_name and win.pid and win.exe_path:
                     self._cached_app = win.process_name

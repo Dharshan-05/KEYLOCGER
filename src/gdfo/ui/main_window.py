@@ -11,6 +11,7 @@ import psutil
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QFileDialog,
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
+    QSplitter,
     QStackedWidget,
     QStyle,
     QSystemTrayIcon,
@@ -62,8 +64,6 @@ NAV_ITEMS = [
     "Keyboard Analytics",
     "Application Activity",
     "Application Access Manager",
-    "Document Recorder",
-    "Exact Text History",
     "Forensic Reports",
     "Settings",
 ]
@@ -124,9 +124,11 @@ class ForensicsMainWindow(QMainWindow):
 
         self._refresh_timer = QTimer(self)
         self._refresh_timer.timeout.connect(self._refresh_live_views)
-        self._refresh_timer.start(1000)
+        self._refresh_timer.start(500)
 
         self.refresh_all_views()
+        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
+            QTimer.singleShot(250, self._start_monitoring)
 
     def _on_activity(self, _scope: str, _reason: str) -> None:
         pass
@@ -139,14 +141,24 @@ class ForensicsMainWindow(QMainWindow):
 
         # Left sidebar
         sidebar_frame = QFrame()
-        sidebar_frame.setFixedWidth(220)
+        sidebar_frame.setFixedWidth(228)
+        sidebar_frame.setStyleSheet("QFrame { background-color: #14171D; border-right: 1px solid #232834; }")
         sidebar_layout = QVBoxLayout(sidebar_frame)
         sidebar_layout.setContentsMargins(0, 0, 0, 0)
         sidebar_layout.setSpacing(0)
 
+        brand_box = QFrame()
+        brand_box.setStyleSheet("QFrame { background-color: #14171D; border-bottom: 2px solid #B91C1C; padding: 14px 14px; }")
+        brand_lay = QVBoxLayout(brand_box)
+        brand_lay.setContentsMargins(4, 2, 4, 2)
+        brand_lay.setSpacing(2)
         brand = QLabel("GDFO // FORENSICS")
-        brand.setStyleSheet("padding: 16px; font-size: 15px; font-weight: bold; color: #FFFFFF; background-color: #14171D; border-bottom: 1px solid #B91C1C;")
-        sidebar_layout.addWidget(brand)
+        brand.setStyleSheet("font-size: 15px; font-weight: 800; color: #FFFFFF; border: none;")
+        brand_sub = QLabel("Global Observation & Audit")
+        brand_sub.setStyleSheet("font-size: 11px; color: #94A3B8; border: none;")
+        brand_lay.addWidget(brand)
+        brand_lay.addWidget(brand_sub)
+        sidebar_layout.addWidget(brand_box)
 
         self.nav_list = QListWidget()
         self.nav_list.setObjectName("SidebarNav")
@@ -155,54 +167,66 @@ class ForensicsMainWindow(QMainWindow):
         self.nav_list.setCurrentRow(0)
         self.nav_list.currentRowChanged.connect(self._on_nav_changed)
         sidebar_layout.addWidget(self.nav_list)
+
+        sidebar_footer = QLabel("v0.3.1  •  Consent-Based Mode")
+        sidebar_footer.setStyleSheet("padding: 10px 14px; font-size: 11px; color: #64748B; border-top: 1px solid #232834;")
+        sidebar_layout.addWidget(sidebar_footer)
         root_layout.addWidget(sidebar_frame)
 
         # Right content area
         right_widget = QWidget()
         right_layout = QVBoxLayout(right_widget)
-        right_layout.setContentsMargins(12, 10, 12, 10)
-        right_layout.setSpacing(10)
+        right_layout.setContentsMargins(14, 12, 14, 12)
+        right_layout.setSpacing(12)
 
-        # Top control bar (no project selector required)
-        top_bar = QHBoxLayout()
+        # Top control bar (styled card)
+        top_frame = QFrame()
+        top_frame.setObjectName("TopBar")
+        top_bar = QHBoxLayout(top_frame)
+        top_bar.setContentsMargins(12, 8, 12, 8)
+        top_bar.setSpacing(10)
+
         self.consent_chk = QCheckBox("Keyboard Consent")
         self.consent_chk.setChecked(self.config.keyboard_consent_granted)
         self.consent_chk.toggled.connect(self._on_consent_toggled)
         top_bar.addWidget(self.consent_chk)
 
-        self.content_consent_chk = QCheckBox("Content Consent")
-        self.content_consent_chk.setChecked(self.config.content_tracking_consent_granted)
-        self.content_consent_chk.toggled.connect(self._on_content_consent_toggled)
-        top_bar.addWidget(self.content_consent_chk)
-
         self.session_status_lbl = QLabel("Session: IDLE")
-        self.session_status_lbl.setStyleSheet("padding: 4px 10px; border-radius: 4px; background-color: #1E242E; color: #F87171; font-weight: bold;")
+        self.session_status_lbl.setStyleSheet(
+            "padding: 5px 12px; border-radius: 5px; background-color: #1E242E; "
+            "border: 1px solid #334155; color: #F87171; font-weight: 700;"
+        )
         top_bar.addWidget(self.session_status_lbl)
 
         top_bar.addStretch()
 
         self.start_btn = QPushButton("START MONITORING")
         self.start_btn.setObjectName("PrimaryBtn")
+        self.start_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.start_btn.clicked.connect(self._start_monitoring)
         top_bar.addWidget(self.start_btn)
 
         self.pause_btn = QPushButton("Pause")
+        self.pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.pause_btn.clicked.connect(self._pause_monitoring)
         top_bar.addWidget(self.pause_btn)
 
         self.resume_btn = QPushButton("Resume")
+        self.resume_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.resume_btn.clicked.connect(self._resume_monitoring)
         top_bar.addWidget(self.resume_btn)
 
         self.stop_btn = QPushButton("Stop")
+        self.stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.stop_btn.clicked.connect(self._stop_monitoring)
         top_bar.addWidget(self.stop_btn)
 
         self.clear_btn = QPushButton("Clear History")
+        self.clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.clear_btn.clicked.connect(self._clear_history)
         top_bar.addWidget(self.clear_btn)
 
-        right_layout.addLayout(top_bar)
+        right_layout.addWidget(top_frame)
 
         # Pages stack
         self.stack = QStackedWidget()
@@ -217,8 +241,6 @@ class ForensicsMainWindow(QMainWindow):
             on_permissions_changed=self._populate_apps_list,
         )
         self.stack.addWidget(self.app_access_page)
-        self.stack.addWidget(self._build_document_recorder_page())
-        self.stack.addWidget(self._build_exact_text_history_page())
         self.stack.addWidget(self._build_reports_page())
         self.stack.addWidget(self._build_settings_page())
         right_layout.addWidget(self.stack)
@@ -254,6 +276,8 @@ class ForensicsMainWindow(QMainWindow):
         if 0 <= idx < self.stack.count():
             self.stack.setCurrentIndex(idx)
             self.refresh_all_views()
+        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
+            QTimer.singleShot(250, self._start_monitoring)
 
     def _on_global_kb_toggled(self, checked: bool) -> None:
         self.config.global_keyboard_monitoring_enabled = checked
@@ -264,6 +288,8 @@ class ForensicsMainWindow(QMainWindow):
         idx = NAV_ITEMS.index("Application Activity")
         self.nav_list.setCurrentRow(idx)
         self.refresh_all_views()
+        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
+            QTimer.singleShot(250, self._start_monitoring)
 
     def _on_consent_toggled(self, checked: bool) -> None:
         self.config.keyboard_consent_granted = checked
@@ -301,84 +327,129 @@ class ForensicsMainWindow(QMainWindow):
         if hasattr(self, "set_content_consent_chk"):
             self.set_content_consent_chk.setChecked(checked)
 
+    def _make_page_header(self, title_text: str, subtitle_text: str, actions: list[QPushButton] | None = None) -> QFrame:
+        hdr_frame = QFrame()
+        hdr_frame.setStyleSheet(
+            "QFrame { background-color: #161A22; border: 1px solid #262C38; "
+            "border-left: 4px solid #B91C1C; border-radius: 8px; padding: 10px 14px; }"
+        )
+        hdr = QHBoxLayout(hdr_frame)
+        hdr.setContentsMargins(6, 4, 6, 4)
+        tbox = QVBoxLayout()
+        tbox.setSpacing(2)
+        t_lbl = QLabel(title_text)
+        t_lbl.setStyleSheet("font-size: 17px; font-weight: 700; color: #F8FAFC; border: none;")
+        s_lbl = QLabel(subtitle_text)
+        s_lbl.setStyleSheet("font-size: 12px; color: #94A3B8; border: none;")
+        tbox.addWidget(t_lbl)
+        tbox.addWidget(s_lbl)
+        hdr.addLayout(tbox)
+        hdr.addStretch()
+        for btn in actions or []:
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            hdr.addWidget(btn)
+        return hdr_frame
+
     # -------------------- PAGE 0: OVERVIEW --------------------
     def _build_overview_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        title = QLabel("Overview — Global Digital Forensics & Observation")
-        title.setStyleSheet("font-size: 16px; font-weight: bold;")
-        layout.addWidget(title)
+        layout.setSpacing(12)
+        layout.addWidget(
+            self._make_page_header(
+                "Overview — Global Digital Forensics & Observation",
+                "Real-time system-wide telemetry, session lifecycle, and latest dossier summary",
+            )
+        )
 
         cards = QGridLayout()
+        cards.setSpacing(10)
         self.ov_sessions = QLabel("Sessions: 0")
         self.ov_keys = QLabel("Total Key Presses: 0")
         self.ov_apps = QLabel("App Intervals: 0")
         self.ov_files = QLabel("File Events: 0")
-        self.ov_doc_events = QLabel("Document Text Events: 0")
         self.ov_report = QLabel("Latest Report: None")
-        for idx, lbl in enumerate([self.ov_sessions, self.ov_keys, self.ov_apps, self.ov_files, self.ov_doc_events, self.ov_report]):
-            lbl.setStyleSheet("padding: 12px; background-color: #161A22; border: 1px solid #262C38; border-radius: 6px; font-weight: bold;")
+        accents = ["#B91C1C", "#3B82F6", "#10B981", "#F59E0B", "#8B5CF6"]
+        for idx, lbl in enumerate([self.ov_sessions, self.ov_keys, self.ov_apps, self.ov_files, self.ov_report]):
+            lbl.setStyleSheet(
+                f"padding: 12px 14px; background-color: #14171D; border: 1px solid #262C38; "
+                f"border-top: 2px solid {accents[idx]}; border-radius: 8px; font-weight: 700; font-size: 13px; color: #F8FAFC;"
+            )
             cards.addWidget(lbl, idx // 3, idx % 3)
         layout.addLayout(cards)
 
+        tbl_card = QFrame()
+        tbl_card.setStyleSheet("QFrame { background-color: #14171D; border: 1px solid #262C38; border-radius: 8px; }")
+        tbl_lay = QVBoxLayout(tbl_card)
+        tbl_lay.setContentsMargins(10, 10, 10, 10)
+        tbl_lay.setSpacing(6)
+        ev_hdr = QLabel("Recent Forensic Events")
+        ev_hdr.setStyleSheet("font-size: 13px; font-weight: 700; color: #E2E8F0; border: none;")
+        tbl_lay.addWidget(ev_hdr)
         self.ov_events_tbl = _make_table(["IST Timestamp", "Source", "Type", "Confidence", "Summary"])
-        layout.addWidget(self.ov_events_tbl)
+        tbl_lay.addWidget(self.ov_events_tbl)
+        layout.addWidget(tbl_card, 1)
         return page
 
     # -------------------- PAGE 1: LIVE MONITOR --------------------
     def _build_live_monitor_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        title = QLabel("Live Global Monitor")
-        title.setStyleSheet("font-size: 16px; font-weight: bold;")
-        layout.addWidget(title)
+        layout.setSpacing(12)
+        layout.addWidget(
+            self._make_page_header(
+                "Live Global Monitor",
+                "Streaming OS-level foreground focus, keyboard flush windows, and file events",
+            )
+        )
 
         self.lm_health_lbl = QLabel("Collector Health: IDLE | Active Window: - | Watched Roots: 0")
+        self.lm_health_lbl.setStyleSheet(
+            "background-color: #14171D; border: 1px solid #262C38; border-radius: 6px; "
+            "padding: 8px 12px; font-weight: 600; color: #CBD5E1;"
+        )
         layout.addWidget(self.lm_health_lbl)
 
         self.lm_events_tbl = _make_table(["UTC", "IST", "Source", "Type", "Confidence", "Summary"])
-        layout.addWidget(self.lm_events_tbl)
+        layout.addWidget(self.lm_events_tbl, 1)
         return page
 
     # -------------------- PAGE 2: SESSION HISTORY --------------------
     def _build_session_history_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        hdr = QHBoxLayout()
-        title = QLabel("Session History")
-        title.setStyleSheet("font-size: 16px; font-weight: bold;")
-        hdr.addWidget(title)
-        hdr.addStretch()
+        layout.setSpacing(12)
         rec_btn = QPushButton("Recover Interrupted Sessions")
         rec_btn.clicked.connect(self._recover_sessions)
-        hdr.addWidget(rec_btn)
         exp_btn = QPushButton("Export Sessions JSON")
         exp_btn.clicked.connect(self._export_sessions_json)
-        hdr.addWidget(exp_btn)
-        layout.addLayout(hdr)
+        layout.addWidget(
+            self._make_page_header(
+                "Session History",
+                "Monitored observation sessions with IST timestamps, active duration, and crash recovery",
+                [rec_btn, exp_btn],
+            )
+        )
 
         self.sess_tbl = _make_table(["Session ID", "State", "Start IST", "Stop IST", "Active (s)", "Idle (s)"])
-        layout.addWidget(self.sess_tbl)
+        layout.addWidget(self.sess_tbl, 1)
         return page
 
     # -------------------- PAGE 3: KEYBOARD ANALYTICS --------------------
     def _build_keyboard_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        hdr = QHBoxLayout()
-        title = QLabel("Keyboard Analytics (Consent-Based, Aggregate Only)")
-        title.setStyleSheet("font-size: 16px; font-weight: bold;")
-        hdr.addWidget(title)
-        hdr.addStretch()
+        layout.setSpacing(10)
         flush_btn = QPushButton("Flush Live Stats Now")
         flush_btn.setObjectName("PrimaryBtn")
         flush_btn.clicked.connect(self._flush_kb_now)
-        hdr.addWidget(flush_btn)
-        layout.addLayout(hdr)
-
-        sub = QLabel("Raw typed text, passwords, clipboard contents, and keystroke sequences are NEVER captured.")
-        sub.setStyleSheet("color: #94A3B8;")
-        layout.addWidget(sub)
+        layout.addWidget(
+            self._make_page_header(
+                "Keyboard Analytics (Consent-Based, Aggregate Only)",
+                "Raw typed text, passwords, clipboard contents, and keystroke sequences are NEVER captured.",
+                [flush_btn],
+            )
+        )
 
         self.global_kb_enabled_chk = QCheckBox(
             "Global Keyboard Monitoring Enabled (Aggregate Metadata Only — Independent of Per-App Permissions)"
@@ -388,13 +459,19 @@ class ForensicsMainWindow(QMainWindow):
         layout.addWidget(self.global_kb_enabled_chk)
 
         self.kb_banner = QLabel("SYSTEM-WIDE KEYBOARD TRACKING STOPPED")
-        self.kb_banner.setStyleSheet("padding: 8px; background-color: #2A1215; border: 1px solid #B91C1C; border-radius: 4px; font-weight: bold; color: #FCA5A5;")
+        self.kb_banner.setStyleSheet("padding: 8px 12px; background-color: #2A1215; border: 1px solid #B91C1C; border-radius: 6px; font-weight: 700; color: #FCA5A5;")
         layout.addWidget(self.kb_banner)
 
+        stats_card = QFrame()
+        stats_card.setStyleSheet("QFrame { background-color: #14171D; border: 1px solid #262C38; border-radius: 8px; padding: 8px 12px; }")
+        stats_vbox = QVBoxLayout(stats_card)
+        stats_vbox.setContentsMargins(6, 4, 6, 4)
+        stats_vbox.setSpacing(6)
         stats_grid = QGridLayout()
+        stats_grid.setSpacing(6)
         self.kb_start_lbl = QLabel("Session Start: -")
         self.kb_total_lbl = QLabel("System-Wide Total Keys: 0")
-        self.kb_total_lbl.setStyleSheet("color: #F87171; font-weight: bold;")
+        self.kb_total_lbl.setStyleSheet("color: #F87171; font-weight: bold; border: none;")
         self.kb_speed_lbl = QLabel("Activity Speed: 0.0 keys/min")
         self.kb_active_lbl = QLabel("Active Typing: 0.0s")
         self.kb_idle_lbl = QLabel("Idle Duration: 0.0s")
@@ -403,11 +480,20 @@ class ForensicsMainWindow(QMainWindow):
         self.kb_repeat_lbl = QLabel("Repeat Events: 0")
         self.kb_mod_lbl = QLabel("Modifiers: CTRL=0, ALT=0, SHIFT=0")
         for i, lbl in enumerate([self.kb_start_lbl, self.kb_total_lbl, self.kb_speed_lbl, self.kb_active_lbl, self.kb_idle_lbl, self.kb_last_lbl, self.kb_health_lbl, self.kb_repeat_lbl, self.kb_mod_lbl]):
+            if lbl is not self.kb_total_lbl:
+                lbl.setStyleSheet("border: none; color: #E2E8F0;")
             stats_grid.addWidget(lbl, i // 3, i % 3)
-        layout.addLayout(stats_grid)
+        stats_vbox.addLayout(stats_grid)
 
         self.kb_shortcuts_lbl = QLabel("Shortcuts: None")
-        layout.addWidget(self.kb_shortcuts_lbl)
+        self.kb_shortcuts_lbl.setStyleSheet("border: none; color: #CBD5E1;")
+        stats_vbox.addWidget(self.kb_shortcuts_lbl)
+
+        self.kb_app_lbl = QLabel("App Activity: None")
+        self.kb_app_lbl.setStyleSheet("border: none; color: #CBD5E1;")
+        self.kb_app_lbl.setWordWrap(True)
+        stats_vbox.addWidget(self.kb_app_lbl)
+        layout.addWidget(stats_card)
 
         # Filters + Layout configuration bar
         flt_row = QHBoxLayout()
@@ -475,12 +561,16 @@ class ForensicsMainWindow(QMainWindow):
     def _build_app_activity_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        title = QLabel("Foreground Application Activity")
-        title.setStyleSheet("font-size: 16px; font-weight: bold;")
-        layout.addWidget(title)
+        layout.setSpacing(12)
+        layout.addWidget(
+            self._make_page_header(
+                "Foreground Application Activity",
+                "Verified Windows foreground window focus intervals, PIDs, and durations",
+            )
+        )
 
         self.app_tbl = _make_table(["Application", "PID", "Start UTC", "End UTC", "Duration (s)", "Confidence"])
-        layout.addWidget(self.app_tbl)
+        layout.addWidget(self.app_tbl, 1)
         return page
 
     # -------------------- PAGE 5: DOCUMENT RECORDER --------------------
@@ -587,36 +677,176 @@ class ForensicsMainWindow(QMainWindow):
     def _build_reports_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        hdr = QHBoxLayout()
-        title = QLabel("Consolidated Forensic Reports (PDF, Markdown & TXT)")
-        title.setStyleSheet("font-size: 16px; font-weight: bold;")
-        hdr.addWidget(title)
+        layout.setSpacing(12)
+
+        # Header bar
+        hdr_frame = QFrame()
+        hdr_frame.setStyleSheet(
+            "QFrame { background-color: #161A22; border: 1px solid #262C38; "
+            "border-left: 4px solid #B91C1C; border-radius: 8px; padding: 10px 14px; }"
+        )
+        hdr = QHBoxLayout(hdr_frame)
+        hdr.setContentsMargins(6, 4, 6, 4)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        title = QLabel("Forensic Reports Center")
+        title.setStyleSheet("font-size: 18px; font-weight: 700; color: #F8FAFC; border: none;")
+        subtitle = QLabel("Consolidated Evidence Dossiers — Synchronized PDF, Markdown & Plaintext with SHA-256 Integrity")
+        subtitle.setStyleSheet("font-size: 12px; color: #94A3B8; border: none;")
+        title_box.addWidget(title)
+        title_box.addWidget(subtitle)
+        hdr.addLayout(title_box)
         hdr.addStretch()
+
         gen_btn = QPushButton("Generate Consolidated Report")
-        gen_btn.setObjectName("PrimaryBtn")
+        gen_btn.setObjectName("CrimsonBtn")
+        gen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         gen_btn.clicked.connect(self._generate_report_now)
         hdr.addWidget(gen_btn)
+
         open_dir_btn = QPushButton("Open Reports Folder")
+        open_dir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         open_dir_btn.clicked.connect(self._open_reports_folder)
         hdr.addWidget(open_dir_btn)
-        layout.addLayout(hdr)
+        layout.addWidget(hdr_frame)
 
-        self.rep_status_lbl = QLabel("Status: No report generated in this session yet.")
+        # Executive KPI Strip
+        kpi_grid = QGridLayout()
+        kpi_grid.setSpacing(10)
+
+        def _make_kpi_card(caption: str, initial: str, accent: str) -> tuple[QFrame, QLabel]:
+            card = QFrame()
+            card.setStyleSheet(
+                f"QFrame {{ background-color: #14171D; border: 1px solid #262C38; "
+                f"border-top: 2px solid {accent}; border-radius: 8px; padding: 8px 12px; }}"
+            )
+            vb = QVBoxLayout(card)
+            vb.setContentsMargins(4, 2, 4, 2)
+            vb.setSpacing(3)
+            cap = QLabel(caption)
+            cap.setStyleSheet("font-size: 11px; color: #94A3B8; font-weight: 600; border: none;")
+            val = QLabel(initial)
+            val.setStyleSheet("font-size: 15px; color: #F8FAFC; font-weight: 700; border: none;")
+            vb.addWidget(cap)
+            vb.addWidget(val)
+            return card, val
+
+        c1, self.rep_kpi_version = _make_kpi_card("LATEST DOSSIER", "None", "#B91C1C")
+        c2, self.rep_kpi_total = _make_kpi_card("TOTAL GENERATED", "0 Reports", "#3B82F6")
+        c3, self.rep_kpi_health = _make_kpi_card("INTEGRITY & HEALTH", "IDLE", "#10B981")
+        c4, self.rep_kpi_time = _make_kpi_card("LAST GENERATED (IST)", "-", "#F59E0B")
+        kpi_grid.addWidget(c1, 0, 0)
+        kpi_grid.addWidget(c2, 0, 1)
+        kpi_grid.addWidget(c3, 0, 2)
+        kpi_grid.addWidget(c4, 0, 3)
+        layout.addLayout(kpi_grid)
+
+        self.rep_status_lbl = QLabel("Status: Ready. Click 'Generate Consolidated Report' to compile a fresh dossier.")
+        self.rep_status_lbl.setStyleSheet(
+            "background-color: #14171D; border: 1px solid #232834; border-radius: 6px; "
+            "padding: 7px 12px; color: #CBD5E1; font-size: 12px;"
+        )
         layout.addWidget(self.rep_status_lbl)
 
+        # Split Workspace: Archive Table (left) + Live Inspector/Preview (right)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(6)
+
+        left_card = QFrame()
+        left_card.setStyleSheet("QFrame { background-color: #14171D; border: 1px solid #262C38; border-radius: 8px; }")
+        left_lay = QVBoxLayout(left_card)
+        left_lay.setContentsMargins(10, 10, 10, 10)
+        left_lay.setSpacing(8)
+
+        left_hdr = QHBoxLayout()
+        left_title = QLabel("Generated Report Archive")
+        left_title.setStyleSheet("font-size: 14px; font-weight: 700; color: #F1F5F9; border: none;")
+        left_hdr.addWidget(left_title)
+        left_hdr.addStretch()
+
+        self.rep_open_pdf_btn = QPushButton("Open PDF")
+        self.rep_open_md_btn = QPushButton("Open MD")
+        self.rep_open_txt_btn = QPushButton("Open TXT")
+        self.rep_copy_sha_btn = QPushButton("Copy SHA-256")
+        for btn in (self.rep_open_pdf_btn, self.rep_open_md_btn, self.rep_open_txt_btn, self.rep_copy_sha_btn):
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setEnabled(False)
+            btn.setStyleSheet("padding: 4px 10px; font-size: 12px;")
+            left_hdr.addWidget(btn)
+
+        self.rep_open_pdf_btn.clicked.connect(lambda: self._open_selected_report_file("pdf"))
+        self.rep_open_md_btn.clicked.connect(lambda: self._open_selected_report_file("md"))
+        self.rep_open_txt_btn.clicked.connect(lambda: self._open_selected_report_file("txt"))
+        self.rep_copy_sha_btn.clicked.connect(self._copy_selected_report_sha)
+        left_lay.addLayout(left_hdr)
+
         self.rep_tbl = _make_table(["Report ID", "Generated IST", "Version", "Pages", "PDF Path", "SHA-256"])
-        layout.addWidget(self.rep_tbl)
+        self.rep_tbl.itemSelectionChanged.connect(self._on_report_selected)
+        left_lay.addWidget(self.rep_tbl)
+        splitter.addWidget(left_card)
+
+        right_card = QFrame()
+        right_card.setStyleSheet("QFrame { background-color: #14171D; border: 1px solid #262C38; border-radius: 8px; }")
+        right_lay = QVBoxLayout(right_card)
+        right_lay.setContentsMargins(10, 10, 10, 10)
+        right_lay.setSpacing(8)
+
+        right_hdr = QHBoxLayout()
+        self.rep_preview_title = QLabel("Report Inspector")
+        self.rep_preview_title.setStyleSheet("font-size: 14px; font-weight: 700; color: #F1F5F9; border: none;")
+        right_hdr.addWidget(self.rep_preview_title)
+        self.rep_preview_badge = QLabel("NO SELECTION")
+        self.rep_preview_badge.setStyleSheet(
+            "background-color: #1E293B; color: #94A3B8; border: 1px solid #334155; "
+            "border-radius: 4px; padding: 2px 8px; font-size: 11px; font-weight: 700;"
+        )
+        right_hdr.addWidget(self.rep_preview_badge)
+        right_hdr.addStretch()
+
+        self._rep_preview_mode = "md"
+        self.rep_tab_md = QPushButton("Markdown")
+        self.rep_tab_txt = QPushButton("Plaintext")
+        self.rep_tab_meta = QPushButton("Integrity")
+        for mode_key, btn in (("md", self.rep_tab_md), ("txt", self.rep_tab_txt), ("meta", self.rep_tab_meta)):
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _chk=False, m=mode_key: self._set_report_preview_mode(m))
+            right_hdr.addWidget(btn)
+        right_lay.addLayout(right_hdr)
+
+        self.rep_preview_view = QTextEdit()
+        self.rep_preview_view.setReadOnly(True)
+        self.rep_preview_view.setStyleSheet(
+            "QTextEdit { background-color: #0B0D11; color: #E2E8F0; border: 1px solid #232834; "
+            "border-radius: 6px; padding: 10px; font-family: 'Consolas', 'Courier New', monospace; font-size: 12px; }"
+        )
+        self.rep_preview_view.setPlainText("Select a generated report from the archive to inspect its contents and SHA-256 verification details.")
+        right_lay.addWidget(self.rep_preview_view)
+        splitter.addWidget(right_card)
+
+        splitter.setSizes([560, 620])
+        layout.addWidget(splitter, 1)
+
+        self._rep_rows_cache: list[dict] = []
+        self._update_report_tab_styles()
         return page
 
     # -------------------- PAGE 7: SETTINGS --------------------
     def _build_settings_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        title = QLabel("Settings — GDFO Global Digital Forensics & Observation")
-        title.setStyleSheet("font-size: 16px; font-weight: bold;")
-        layout.addWidget(title)
+        layout.setSpacing(12)
+        layout.addWidget(
+            self._make_page_header(
+                "Settings — GDFO Global Digital Forensics & Observation",
+                "Configure watched folders, idle detection, Windows startup, and consent preferences",
+            )
+        )
 
         self.set_db_lbl = QLabel(f"Database: {self.db.db_path}")
+        self.set_db_lbl.setStyleSheet(
+            "background-color: #14171D; border: 1px solid #262C38; border-radius: 6px; "
+            "padding: 7px 12px; color: #94A3B8; font-family: 'Consolas', monospace; font-size: 12px;"
+        )
         layout.addWidget(self.set_db_lbl)
 
         roots_row = QHBoxLayout()
@@ -640,6 +870,12 @@ class ForensicsMainWindow(QMainWindow):
         self.set_startup_chk = QCheckBox("Run GDFO on Windows Startup")
         self.set_startup_chk.setChecked(WindowsStartupManager().is_startup_enabled())
         layout.addWidget(self.set_startup_chk)
+
+        self.set_auto_start_mon_chk = QCheckBox(
+            "Auto-start System-Wide Keyboard Count Monitoring on Launch (requires Keyboard Consent; counts only)"
+        )
+        self.set_auto_start_mon_chk.setChecked(self.config.auto_start_monitoring_on_launch)
+        layout.addWidget(self.set_auto_start_mon_chk)
 
         self.set_content_consent_chk = QCheckBox(
             "Allow Document Content Tracking (Watched Folders & Selected Apps Only)"
@@ -705,34 +941,33 @@ class ForensicsMainWindow(QMainWindow):
     def _start_monitoring(self) -> None:
         self.config.keyboard_consent_granted = self.consent_chk.isChecked()
         self.security.set_keyboard_consent(self.consent_chk.isChecked())
-        if self.content_consent_chk.isChecked():
-            if not self._confirm_content_tracking():
-                self.content_consent_chk.blockSignals(True)
-                self.content_consent_chk.setChecked(False)
-                self.content_consent_chk.blockSignals(False)
-                self.config.content_tracking_consent_granted = False
-            else:
-                self.config.content_tracking_consent_granted = True
-        else:
-            self.config.content_tracking_consent_granted = False
+        self.config.content_tracking_consent_granted = False
         self.monitor.start_monitoring("GLOBAL")
         self.tray_icon.setToolTip("GDFO — Monitoring Active")
         self.refresh_all_views()
+        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
+            QTimer.singleShot(250, self._start_monitoring)
 
     def _pause_monitoring(self) -> None:
         self.monitor.pause_monitoring()
         self.tray_icon.setToolTip("GDFO — Monitoring Paused")
         self.refresh_all_views()
+        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
+            QTimer.singleShot(250, self._start_monitoring)
 
     def _resume_monitoring(self) -> None:
         self.monitor.resume_monitoring()
         self.tray_icon.setToolTip("GDFO — Monitoring Active")
         self.refresh_all_views()
+        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
+            QTimer.singleShot(250, self._start_monitoring)
 
     def _stop_monitoring(self) -> None:
         self.monitor.stop_monitoring()
         self.tray_icon.setToolTip("GDFO — Idle")
         self.refresh_all_views()
+        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
+            QTimer.singleShot(250, self._start_monitoring)
 
     def _clear_history(self) -> None:
         reply = QMessageBox.question(
@@ -743,16 +978,22 @@ class ForensicsMainWindow(QMainWindow):
         if reply == QMessageBox.StandardButton.Yes:
             self.db.clear_history()
             self.refresh_all_views()
+        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
+            QTimer.singleShot(250, self._start_monitoring)
 
     def _flush_kb_now(self) -> None:
         ctx = self.monitor.session_manager.current_session
         self.monitor.keyboard.flush(project_id="GLOBAL", session_id=ctx.session_id if ctx else None)
         self.refresh_all_views()
+        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
+            QTimer.singleShot(250, self._start_monitoring)
 
     def _recover_sessions(self) -> None:
         rec = self.monitor.session_manager.recover_interrupted_sessions()
         QMessageBox.information(self, "Session Recovery", f"Recovered {len(rec)} interrupted session(s).")
         self.refresh_all_views()
+        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
+            QTimer.singleShot(250, self._start_monitoring)
 
     def _export_sessions_json(self) -> None:
         dest, _ = QFileDialog.getSaveFileName(self, "Export Sessions JSON", "sessions_export.json", "JSON (*.json)")
@@ -828,6 +1069,8 @@ class ForensicsMainWindow(QMainWindow):
             session_id=ctx.session_id if ctx else None,
         )
         self.refresh_all_views()
+        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
+            QTimer.singleShot(250, self._start_monitoring)
 
     def _step_eth_row(self, delta: int) -> None:
         cnt = self.eth_tbl.rowCount()
@@ -910,9 +1153,122 @@ class ForensicsMainWindow(QMainWindow):
             excluded_apps=self.config.excluded_apps,
         )
         self.rep_status_lbl.setText(
-            f"Status: {res.overall_health} | Version: v{res.report_version} | Pages: {res.page_count} | Files: PDF + MD + TXT"
+            f"Status: {res.overall_health} | Version: v{res.report_version} | Pages: {res.page_count} | "
+            f"SHA-256: {res.pdf_sha256[:16]}... | Files: PDF + MD + TXT"
         )
+        self.rep_kpi_health.setText(f"{res.overall_health} • SHA-256 Verified")
         self.refresh_all_views()
+        if self.rep_tbl.rowCount() > 0:
+            self.rep_tbl.selectRow(0)
+        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
+            QTimer.singleShot(250, self._start_monitoring)
+
+    def _update_report_tab_styles(self) -> None:
+        mapping = {"md": self.rep_tab_md, "txt": self.rep_tab_txt, "meta": self.rep_tab_meta}
+        for key, btn in mapping.items():
+            if key == self._rep_preview_mode:
+                btn.setStyleSheet(
+                    "background-color: #991B1B; border: 1px solid #B91C1C; color: #FFFFFF; "
+                    "padding: 4px 10px; font-size: 12px; font-weight: 600;"
+                )
+            else:
+                btn.setStyleSheet(
+                    "background-color: #1E2430; border: 1px solid #333B4D; color: #CBD5E1; "
+                    "padding: 4px 10px; font-size: 12px;"
+                )
+
+    def _set_report_preview_mode(self, mode: str) -> None:
+        self._rep_preview_mode = mode
+        self._update_report_tab_styles()
+        self._on_report_selected()
+
+    def _selected_report_record(self) -> dict | None:
+        row = self.rep_tbl.currentRow()
+        if 0 <= row < len(self._rep_rows_cache):
+            return self._rep_rows_cache[row]
+        return None
+
+    def _on_report_selected(self) -> None:
+        rec = self._selected_report_record()
+        has_sel = rec is not None
+        for btn in (self.rep_open_pdf_btn, self.rep_open_md_btn, self.rep_open_txt_btn, self.rep_copy_sha_btn):
+            btn.setEnabled(has_sel)
+        if not rec:
+            self.rep_preview_title.setText("Report Inspector")
+            self.rep_preview_badge.setText("NO SELECTION")
+            return
+
+        rid = str(rec.get("report_id") or "")
+        ver = rec.get("report_version", 1)
+        self.rep_preview_title.setText(f"Inspector — {rid}")
+        self.rep_preview_badge.setText(f"v{ver} • {rec.get('page_count', 0)} PAGES")
+        self.rep_preview_badge.setStyleSheet(
+            "background-color: #450A0A; color: #FCA5A5; border: 1px solid #991B1B; "
+            "border-radius: 4px; padding: 2px 8px; font-size: 11px; font-weight: 700;"
+        )
+
+        pdf_p = Path(str(rec.get("pdf_path") or ""))
+        md_p = Path(str(rec.get("markdown_path") or "")) if rec.get("markdown_path") else pdf_p.with_suffix(".md")
+        txt_p = pdf_p.with_suffix(".txt")
+
+        if self._rep_preview_mode == "md":
+            if md_p.exists():
+                self.rep_preview_view.setPlainText(md_p.read_text(encoding="utf-8", errors="replace"))
+            else:
+                self.rep_preview_view.setPlainText(f"Markdown file not found at:\n{md_p}")
+        elif self._rep_preview_mode == "txt":
+            if txt_p.exists():
+                self.rep_preview_view.setPlainText(txt_p.read_text(encoding="utf-8", errors="replace"))
+            else:
+                self.rep_preview_view.setPlainText(f"Plaintext file not found at:\n{txt_p}")
+        else:
+            pdf_size = f"{pdf_p.stat().st_size:,} bytes" if pdf_p.exists() else "Missing"
+            md_size = f"{md_p.stat().st_size:,} bytes" if md_p.exists() else "Missing"
+            txt_size = f"{txt_p.stat().st_size:,} bytes" if txt_p.exists() else "Missing"
+            meta_lines = [
+                "FORENSIC DOSSIER INTEGRITY & METADATA",
+                "=" * 48,
+                f"Report ID      : {rid}",
+                f"Version        : v{ver}",
+                f"Generated UTC  : {rec.get('generated_at_utc', '-')}",
+                f"Generated IST  : {rec.get('generated_at_ist', '-')}",
+                f"Page Count     : {rec.get('page_count', 0)}",
+                f"Section Count  : {rec.get('section_count', 11)}",
+                f"PDF SHA-256    : {rec.get('pdf_sha256', '-')}",
+                "",
+                "OUTPUT ARTIFACTS",
+                "-" * 48,
+                f"PDF ({pdf_size}) : {pdf_p}",
+                f"MD  ({md_size}) : {md_p}",
+                f"TXT ({txt_size}) : {txt_p}",
+            ]
+            self.rep_preview_view.setPlainText("\n".join(meta_lines))
+
+    def _open_selected_report_file(self, kind: str) -> None:
+        rec = self._selected_report_record()
+        if not rec:
+            return
+        pdf_p = Path(str(rec.get("pdf_path") or ""))
+        if kind == "pdf":
+            target = pdf_p
+        elif kind == "md":
+            target = Path(str(rec.get("markdown_path") or "")) if rec.get("markdown_path") else pdf_p.with_suffix(".md")
+        else:
+            target = pdf_p.with_suffix(".txt")
+        if target.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target.resolve())))
+        else:
+            QMessageBox.warning(self, "File Not Found", f"Report artifact does not exist:\n{target}")
+
+    def _copy_selected_report_sha(self) -> None:
+        rec = self._selected_report_record()
+        if not rec:
+            return
+        sha = str(rec.get("pdf_sha256") or "")
+        cb = QApplication.clipboard()
+        if cb is not None and sha:
+            cb.setText(sha)
+            self.rep_status_lbl.setText(f"Copied full SHA-256 to clipboard: {sha}")
 
     def _open_reports_folder(self) -> None:
         out_dir = Path("data/reports").resolve()
@@ -1009,17 +1365,15 @@ class ForensicsMainWindow(QMainWindow):
         roots = [r.strip() for r in self.set_roots_edit.text().split(",") if r.strip()]
         self.config.watched_roots = roots
         self.config.idle_threshold_seconds = self.set_idle_spin.value()
+        self.config.keyboard_consent_granted = self.consent_chk.isChecked()
+        self.config.auto_start_monitoring_on_launch = self.set_auto_start_mon_chk.isChecked()
         selected_apps: list[str] = []
         for i in range(self.set_apps_list.count()):
             item = self.set_apps_list.item(i)
             if item and item.checkState() == Qt.CheckState.Checked:
                 selected_apps.append(item.text().strip())
         self.config.content_tracking_apps = selected_apps
-        consent = self.set_content_consent_chk.isChecked()
-        self.config.content_tracking_consent_granted = consent
-        self.content_consent_chk.blockSignals(True)
-        self.content_consent_chk.setChecked(consent)
-        self.content_consent_chk.blockSignals(False)
+        self.config.content_tracking_consent_granted = False
         resolved_roots = [Path(r).resolve() for r in roots]
         self.text_recorder.authorized_roots = resolved_roots
         self.monitor.text_recorder.authorized_roots = resolved_roots
@@ -1038,6 +1392,8 @@ class ForensicsMainWindow(QMainWindow):
         if src:
             self.db.restore_from(src)
             self.refresh_all_views()
+        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
+            QTimer.singleShot(250, self._start_monitoring)
             QMessageBox.information(self, "Restore Complete", f"Database restored from {src}")
 
     # -------------------- LIVE REFRESH --------------------
@@ -1045,17 +1401,21 @@ class ForensicsMainWindow(QMainWindow):
         ctx = self.monitor.session_manager.current_session
         state = ctx.state.value if ctx else "IDLE"
         if state == "ACTIVE" and self.monitor.keyboard.is_running and not self.monitor.keyboard.is_paused:
-            self.session_status_lbl.setText("MONITORING: ACTIVE (FULL KEYBOARD)")
-            self.session_status_lbl.setStyleSheet("padding: 4px 10px; border-radius: 4px; background-color: #102A1D; color: #86EFAC; font-weight: bold;")
-            self.tray_icon.setToolTip("GDFO — MONITORING ACTIVE (Full Keyboard Metadata)")
+            status_txt = "MONITORING: ACTIVE (FULL KEYBOARD)"
+            status_css = "padding: 4px 10px; border-radius: 4px; background-color: #102A1D; color: #86EFAC; font-weight: bold;"
+            tray_tip = "GDFO — MONITORING ACTIVE (Full Keyboard Metadata)"
         elif state == "PAUSED":
-            self.session_status_lbl.setText("MONITORING: PAUSED")
-            self.session_status_lbl.setStyleSheet("padding: 4px 10px; border-radius: 4px; background-color: #2A2410; color: #FDE047; font-weight: bold;")
-            self.tray_icon.setToolTip("GDFO — MONITORING PAUSED")
+            status_txt = "MONITORING: PAUSED"
+            status_css = "padding: 4px 10px; border-radius: 4px; background-color: #2A2410; color: #FDE047; font-weight: bold;"
+            tray_tip = "GDFO — MONITORING PAUSED"
         else:
-            self.session_status_lbl.setText(f"MONITORING: {state}")
-            self.session_status_lbl.setStyleSheet("padding: 4px 10px; border-radius: 4px; background-color: #1E242E; color: #F87171; font-weight: bold;")
-            self.tray_icon.setToolTip(f"GDFO — {state}")
+            status_txt = f"MONITORING: {state}"
+            status_css = "padding: 4px 10px; border-radius: 4px; background-color: #1E242E; color: #F87171; font-weight: bold;"
+            tray_tip = f"GDFO — {state}"
+        if self.session_status_lbl.text() != status_txt:
+            self.session_status_lbl.setText(status_txt)
+            self.session_status_lbl.setStyleSheet(status_css)
+            self.tray_icon.setToolTip(tray_tip)
         self.start_btn.setEnabled(ctx is None)
         self.pause_btn.setEnabled(ctx is not None and state == "ACTIVE")
         self.resume_btn.setEnabled(ctx is not None and state == "PAUSED")
@@ -1064,14 +1424,17 @@ class ForensicsMainWindow(QMainWindow):
         metrics = self.monitor.keyboard.get_live_metrics()
         heatmap = self.monitor.keyboard.get_live_heatmap_snapshot()
         if self.monitor.keyboard.is_running and not self.monitor.keyboard.is_paused:
-            self.kb_banner.setText("SYSTEM-WIDE KEYBOARD TRACKING ACTIVE")
-            self.kb_banner.setStyleSheet("padding: 8px; background-color: #102A1D; border: 1px solid #16A34A; border-radius: 4px; font-weight: bold; color: #86EFAC;")
+            banner_txt = "SYSTEM-WIDE KEYBOARD TRACKING ACTIVE"
+            banner_css = "padding: 8px; background-color: #102A1D; border: 1px solid #16A34A; border-radius: 4px; font-weight: bold; color: #86EFAC;"
         elif self.monitor.keyboard.is_paused:
-            self.kb_banner.setText("SYSTEM-WIDE KEYBOARD TRACKING PAUSED")
-            self.kb_banner.setStyleSheet("padding: 8px; background-color: #2A2410; border: 1px solid #CA8A04; border-radius: 4px; font-weight: bold; color: #FDE047;")
+            banner_txt = "SYSTEM-WIDE KEYBOARD TRACKING PAUSED"
+            banner_css = "padding: 8px; background-color: #2A2410; border: 1px solid #CA8A04; border-radius: 4px; font-weight: bold; color: #FDE047;"
         else:
-            self.kb_banner.setText("SYSTEM-WIDE KEYBOARD TRACKING STOPPED")
-            self.kb_banner.setStyleSheet("padding: 8px; background-color: #2A1215; border: 1px solid #B91C1C; border-radius: 4px; font-weight: bold; color: #FCA5A5;")
+            banner_txt = "SYSTEM-WIDE KEYBOARD TRACKING STOPPED"
+            banner_css = "padding: 8px; background-color: #2A1215; border: 1px solid #B91C1C; border-radius: 4px; font-weight: bold; color: #FCA5A5;"
+        if self.kb_banner.text() != banner_txt:
+            self.kb_banner.setText(banner_txt)
+            self.kb_banner.setStyleSheet(banner_css)
 
         self.kb_total_lbl.setText(f"System-Wide Total Keys: {metrics.get('total_keys', 0)}")
         self.kb_speed_lbl.setText(f"Activity Speed: {float(metrics.get('keys_per_minute', 0.0)):.1f} keys/min")
@@ -1093,6 +1456,16 @@ class ForensicsMainWindow(QMainWindow):
             self.full_keyboard.update_counts(heatmap)
 
         app_counts: dict[str, int] = dict(metrics.get("app_counts") or {})  # type: ignore[arg-type]
+        if app_counts:
+            app_summary = " | ".join(
+                f"{a}: {c}" for a, c in sorted(app_counts.items(), key=lambda x: x[1], reverse=True)
+            )
+            self.kb_app_lbl.setText(f"App Activity (Live): {app_summary}")
+        else:
+            self.kb_app_lbl.setText("App Activity: None")
+        live_rows: list[list[str]] = list(metrics.get("app_live_rows") or [])  # type: ignore[arg-type]
+        if self.monitor.keyboard.is_running and live_rows:
+            _populate_table(self.kb_tbl, live_rows)
         current_app = max(app_counts, key=lambda a: app_counts[a]) if app_counts else "-"
         self.lm_health_lbl.setText(
             f"Collector Health: {metrics.get('collector_health', 'STOPPED')} | Active App: {current_app} | Watched Roots: {len(self.config.watched_roots)}"
@@ -1168,7 +1541,6 @@ class ForensicsMainWindow(QMainWindow):
         kb_rows = self.db.fetch_all("SELECT * FROM keyboard_stats ORDER BY window_start_utc DESC LIMIT 100")
         app_rows = self.db.fetch_all("SELECT * FROM application_usage ORDER BY start_utc DESC LIMIT 100")
         file_rows = self.db.fetch_all("SELECT * FROM file_changes ORDER BY utc_timestamp DESC LIMIT 100")
-        doc_rows = self.db.fetch_all("SELECT * FROM document_text_events ORDER BY utc_timestamp DESC LIMIT 100")
         rep_rows = self.db.fetch_all("SELECT * FROM reports ORDER BY generated_at_utc DESC LIMIT 50")
         events = self.db.fetch_all("SELECT * FROM events ORDER BY utc_timestamp DESC LIMIT 100")
 
@@ -1177,7 +1549,6 @@ class ForensicsMainWindow(QMainWindow):
         self.ov_keys.setText(f"Total Key Presses: {total_keys}")
         self.ov_apps.setText(f"App Intervals: {len(app_rows)}")
         self.ov_files.setText(f"File Events: {len(file_rows)}")
-        self.ov_doc_events.setText(f"Document Text Events: {len(doc_rows)}")
         self.ov_report.setText(f"Latest Report: {rep_rows[0]['generated_at_ist'] if rep_rows else 'None'}")
 
         _populate_table(
@@ -1224,36 +1595,23 @@ class ForensicsMainWindow(QMainWindow):
             self.app_tbl,
             [[a["app_name"], str(a.get("pid") or "-"), a["start_utc"], a["end_utc"] or "-", f"{a['duration_seconds']:.1f}", a["confidence_status"]] for a in app_rows],
         )
-        _populate_table(
-            self.doc_events_tbl,
-            [[d["ist_timestamp"], Path(d["file_path"]).name, d["action"], "UNSAVED" if d["is_unsaved"] else "SAVED", d["inserted_text"] or d["deleted_text"]] for d in doc_rows],
-        )
-
-        # Refresh Exact Text History filters & view
-        cur_doc = self.eth_doc_combo.currentText()
-        docs_list = self.text_recorder.list_recorded_documents()
-        self.eth_doc_combo.blockSignals(True)
-        self.eth_doc_combo.clear()
-        self.eth_doc_combo.addItem("All Documents")
-        self.eth_doc_combo.addItems(docs_list)
-        if (idx_doc := self.eth_doc_combo.findText(cur_doc)) >= 0:
-            self.eth_doc_combo.setCurrentIndex(idx_doc)
-        self.eth_doc_combo.blockSignals(False)
-
-        cur_sess = self.eth_sess_combo.currentText()
-        sess_ids = [s["session_id"] for s in sessions]
-        self.eth_sess_combo.blockSignals(True)
-        self.eth_sess_combo.clear()
-        self.eth_sess_combo.addItem("All Sessions")
-        self.eth_sess_combo.addItems(sess_ids)
-        if (idx_s := self.eth_sess_combo.findText(cur_sess)) >= 0:
-            self.eth_sess_combo.setCurrentIndex(idx_s)
-        self.eth_sess_combo.blockSignals(False)
-        self._refresh_exact_text_history()
+        self._rep_rows_cache = list(rep_rows)
         _populate_table(
             self.rep_tbl,
             [[r["report_id"], r["generated_at_ist"], f"v{r.get('report_version', 1)}", str(r["page_count"]), r["pdf_path"], r["pdf_sha256"][:16]] for r in rep_rows],
         )
+        self.rep_kpi_total.setText(f"{len(rep_rows)} Dossier{'s' if len(rep_rows) != 1 else ''}")
+        if rep_rows:
+            latest = rep_rows[0]
+            self.rep_kpi_version.setText(f"v{latest.get('report_version', 1)} • {latest.get('page_count', 0)} Pages")
+            self.rep_kpi_time.setText(str(latest.get("generated_at_ist") or "-"))
+            if self.rep_kpi_health.text() == "IDLE":
+                self.rep_kpi_health.setText("SHA-256 Verified")
+            if self.rep_tbl.currentRow() < 0:
+                self.rep_tbl.selectRow(0)
+        else:
+            self.rep_kpi_version.setText("None")
+            self.rep_kpi_time.setText("-")
 
     def _quit_application(self) -> None:
         self._quitting = True

@@ -78,6 +78,6 @@ def test_instant_keyboard_tracking_lifecycle(tmp_path):
 
     res = ConsolidatedPDFGenerator(db2).generate_report(output_dir=tmp_path / "reports")
     assert res.pdf_path.exists()
-    assert res.section_count == 14
+    assert res.section_count == 11
     assert "COPY" in res.markdown_path.read_text(encoding="utf-8")
     db2.close()

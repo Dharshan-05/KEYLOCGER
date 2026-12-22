@@ -19,7 +19,7 @@ def now_bundle(include_monotonic: bool = True) -> TimestampBundle:
     return TimestampBundle(
         utc_timestamp=utc_dt.isoformat(),
         local_timestamp=local_dt.isoformat(),
-        ist_timestamp=ist_dt.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] + " IST",
+        ist_timestamp=ist_dt.strftime("%Y-%m-%d %H:%M:%S") + " IST",
         monotonic_ns=time.monotonic_ns() if include_monotonic else None,
     )
 

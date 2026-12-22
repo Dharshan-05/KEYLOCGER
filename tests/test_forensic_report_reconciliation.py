@@ -114,20 +114,13 @@ def test_3_midnight_ist_rollover():
 
 def test_4_document_text_events_in_all_formats(tmp_path):
     db = ForensicsDatabase(tmp_path / "doctext.db")
-    notes = tmp_path / "notes.txt"
-    notes.write_text("What's your name?\n", encoding="utf-8")
-
-    res_empty = ConsolidatedPDFGenerator(db).generate_report(output_dir=tmp_path / "reports_empty")
-    assert "No authorized document text events recorded." in res_empty.markdown_path.read_text(encoding="utf-8")
-    assert "No authorized document text events recorded." in res_empty.txt_path.read_text(encoding="utf-8")
-
-    rec = AuthorizedTextRecorder(db, SecurityPrivacyManager(), authorized_roots=[tmp_path])
-    rec.record_text_change("GLOBAL", notes, "TEXT_INSERTED", inserted_text="What's your name?")
-
-    res_pop = ConsolidatedPDFGenerator(db).generate_report(output_dir=tmp_path / "reports_pop")
-    assert "What's your name?" in res_pop.markdown_path.read_text(encoding="utf-8")
-    assert "What's your name?" in res_pop.txt_path.read_text(encoding="utf-8")
-    assert res_pop.pdf_path.exists() and res_pop.pdf_path.read_bytes().startswith(b"%PDF-")
+    res = ConsolidatedPDFGenerator(db).generate_report(output_dir=tmp_path / "reports_appkb")
+    md = res.markdown_path.read_text(encoding="utf-8")
+    txt = res.txt_path.read_text(encoding="utf-8")
+    assert "Application-Wise Keyboard Summary" in md
+    assert "APPLICATION-WISE KEYBOARD TOTALS" in txt
+    assert "Exact Document Text History" not in md
+    assert res.pdf_path.exists() and res.pdf_path.read_bytes().startswith(b"%PDF-")
     db.close()
 
 
@@ -157,23 +150,31 @@ def test_8_all_14_sections_unique_and_sequential(tmp_path):
     res = ConsolidatedPDFGenerator(db).generate_report(output_dir=tmp_path / "reports")
     md_text = res.markdown_path.read_text(encoding="utf-8")
     found = [int(m) for m in re.findall(r"^## (\d+)\.\s", md_text, flags=re.MULTILINE)]
-    assert found == list(range(1, 10))
+    assert found == list(range(1, 8))
     assert res.validation_checks["SECTION_COMPLETENESS"] == "PASS"
-    assert res.section_count == 14
+    assert res.section_count == 11
     db.close()
 
 
 def test_9_no_essential_truncation_in_md_txt(tmp_path):
     db = ForensicsDatabase(tmp_path / "notrunc.db")
-    notes = tmp_path / "design.txt"
-    notes.write_text("Long authorized forensic entry", encoding="utf-8")
-    long_text = "Detailed observation entry for verification without truncation across markdown and text exports"
-    rec = AuthorizedTextRecorder(db, SecurityPrivacyManager(), authorized_roots=[tmp_path])
-    rec.record_text_change("GLOBAL", notes, "TEXT_INSERTED", inserted_text=long_text)
+    long_summary = "Detailed observation entry for verification without truncation across markdown and text exports"
+    db.insert_event(
+        event_id="EVT-NOTRUNC1",
+        project_id="GLOBAL",
+        session_id=None,
+        utc_timestamp="2026-12-22T04:41:02+00:00",
+        local_timestamp="2026-12-22T10:11:02+05:30",
+        ist_timestamp="2026-12-22 10:11:02 IST",
+        event_source="AppMonitor",
+        event_type="APP_FOCUSED",
+        confidence_status="VERIFIED",
+        summary=long_summary,
+    )
 
     res = ConsolidatedPDFGenerator(db).generate_report(output_dir=tmp_path / "reports")
-    assert long_text in res.markdown_path.read_text(encoding="utf-8")
-    assert long_text in res.txt_path.read_text(encoding="utf-8")
+    assert long_summary in res.markdown_path.read_text(encoding="utf-8")
+    assert long_summary in res.txt_path.read_text(encoding="utf-8")
     db.close()
 
 
@@ -183,7 +184,7 @@ def test_10_last_updated_degraded_when_reconciliation_fails(tmp_path):
         per_key_counts={"A": 40},
         app_kb_totals={"Code.exe": 40},
         kb_rows=[{"total_keys": 100, "app_name": "Code.exe"}],
-        section_numbers=list(range(2, 15)),
+        section_numbers=list(range(2, 12)),
     )
     assert bad.passed is False
     assert any("Per-key sum" in e for e in bad.errors)

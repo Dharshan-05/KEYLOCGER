@@ -65,8 +65,8 @@ class LiveDevelopmentMonitor:
             ),
             on_change_callback=self._on_file_change,
             get_active_app=self.get_current_foreground_app,
-            is_content_tracking_allowed=self.is_content_tracking_allowed,
-            text_recorder=self.text_recorder,
+            is_content_tracking_allowed=lambda _app: False,
+            text_recorder=None,
         )
         self.keyboard = KeyboardAnalyticsCollector(
             db=db,
@@ -151,6 +151,11 @@ class LiveDevelopmentMonitor:
             return self.session_manager.current_session.session_id
 
         scope_id = project_id or "GLOBAL"
+        if self.config.auto_authorize_selected_apps:
+            self.app_access.discover_applications(include_running=True, include_installed=False)
+            if self.config.auto_track_apps:
+                self.app_access.authorize_selected_apps(self.config.auto_track_apps)
+            self.app_access.authorize_catalog_apps()
         self.text_recorder.authorized_roots = [
             Path(r).resolve() for r in self.config.watched_roots if Path(r).exists()
         ]
@@ -285,17 +290,11 @@ class LiveDevelopmentMonitor:
                 if (
                     self.keyboard.is_running
                     and not self.keyboard.is_paused
-                    and time.monotonic() - self._last_kb_flush_mono >= min(15, self.config.keyboard_aggregate_interval_seconds)
+                    and time.monotonic() - self._last_kb_flush_mono >= min(5, self.config.keyboard_aggregate_interval_seconds)
                 ):
                     self.keyboard.flush(project_id=ctx.project_id, session_id=ctx.session_id)
                     self._last_kb_flush_mono = time.monotonic()
-                if (
-                    self.config.content_tracking_consent_granted
-                    and time.monotonic() - self._last_editor_poll_mono >= 5.0
-                ):
-                    self.text_recorder.ingest_editor_stream(ctx.project_id or "GLOBAL")
-                    self._last_editor_poll_mono = time.monotonic()
-            self._stop_event.wait(3.0)
+            self._stop_event.wait(1.0)
 
     def _track_app_switch(
         self,

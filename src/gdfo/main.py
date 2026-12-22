@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import platform
+import signal
 import sys
 
 from gdfo.core.config import AppConfig
@@ -68,6 +69,7 @@ def main(argv: list[str] | None = None) -> int:
             app.setWindowIcon(QIcon(str(icon_path)))
 
         window = ForensicsMainWindow(config, db)
+        signal.signal(signal.SIGINT, lambda *_args: window._quit_application())
         if not args.minimized:
             window.show()
         else:

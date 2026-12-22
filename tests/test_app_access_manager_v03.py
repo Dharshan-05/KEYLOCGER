@@ -189,3 +189,82 @@ def test_antigravity_ide_supports_exact_text_integration(tmp_path: Path) -> None
     ide_exe.write_bytes(b"MZ-antigravity-ide")
     app = mgr.register_manual_executable(ide_exe)
     assert app["capabilities"][PERMISSION_EXACT_TEXT] is True
+
+
+def test_auto_authorize_selected_core_apps_and_respect_revocation(tmp_path: Path) -> None:
+    db = ForensicsDatabase(tmp_path / "core_apps.db")
+    mgr = ApplicationAccessManager(db, SecurityPrivacyManager())
+    cfg = AppConfig()
+
+    registered = {}
+    for name in ("brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "Code.exe", "Antigravity.exe", "Antigravity IDE.exe", "WindowsTerminal.exe", "vlc.exe"):
+        p = tmp_path / name
+        p.write_bytes(f"MZ-{name}".encode())
+        registered[name] = mgr.register_manual_executable(p)
+
+    count = mgr.authorize_selected_apps(cfg.auto_track_apps)
+    assert count == 8  # All 8 core apps authorized; vlc.exe left DISCOVERED
+
+    for core in ("brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "Code.exe", "Antigravity.exe", "Antigravity IDE.exe", "WindowsTerminal.exe"):
+        st = mgr.get_application(registered[core]["application_id"])
+        assert st is not None and st["status"] == "AUTHORIZED"
+        assert st["permissions"][PERMISSION_KEYBOARD] is True
+
+    vlc_st = mgr.get_application(registered["vlc.exe"]["application_id"])
+    assert vlc_st is not None and vlc_st["status"] == "DISCOVERED"
+
+    # Explicit revocation must not be overwritten by subsequent auto-authorize calls
+    mgr.revoke_application(registered["brave.exe"]["application_id"])
+    assert mgr.authorize_selected_apps(cfg.auto_track_apps) == 0
+    brave_st = mgr.get_application(registered["brave.exe"]["application_id"])
+    assert brave_st is not None and brave_st["status"] == "REVOKED"
+
+
+def test_master_software_catalog_auto_detect_and_excludes_password_managers(tmp_path: Path) -> None:
+    from gdfo.monitoring.software_catalog import CATALOG_CATEGORIES, SOFTWARE_CATALOG
+
+    assert len(CATALOG_CATEGORIES) == 24
+    assert len(SOFTWARE_CATALOG) >= 100
+
+    db = ForensicsDatabase(tmp_path / "catalog_apps.db")
+    mgr = ApplicationAccessManager(db, SecurityPrivacyManager())
+
+    sample_catalog_exes = [
+        ("chrome.exe", "Google Chrome", "Web Browsers"),
+        ("Code.exe", "Visual Studio Code", "IDEs & Code Editors"),
+        ("wt.exe", "Windows Terminal", "Terminals & CLI"),
+        ("ollama.exe", "Ollama", "AI & ML Platforms"),
+        ("dbeaver.exe", "DBeaver", "Database Management"),
+        ("Postman.exe", "Postman", "API Development & Testing"),
+        ("Docker Desktop.exe", "Docker Desktop", "DevOps & Cloud"),
+        ("Figma.exe", "Figma", "UI/UX & Design"),
+        ("obs64.exe", "OBS Studio", "Video, Audio & Streaming"),
+        ("Notion.exe", "Notion", "Office & Productivity"),
+        ("Wireshark.exe", "Wireshark", "API Development & Testing"),
+        ("Unity.exe", "Unity", "Gaming & Game Development"),
+        ("Obsidian.exe", "Obsidian", "Office & Productivity"),
+    ]
+    registered = {}
+    for exe_name, expected_name, expected_cat in sample_catalog_exes:
+        p = tmp_path / exe_name
+        p.write_bytes(f"MZ-{exe_name}".encode())
+        app = mgr.register_manual_executable(p)
+        assert app["application_name"] == expected_name
+        assert app["capabilities"]["category"] == expected_cat
+        assert app["status"] == "DISCOVERED"
+        registered[exe_name] = app
+
+    # Password managers must stay excluded and never auto-authorized
+    for pm_exe in ("1password.exe", "bitwarden.exe", "keepassxc.exe"):
+        pm_path = tmp_path / pm_exe
+        pm_path.write_bytes(b"MZ-pm")
+        assert mgr._upsert_discovered_app(pm_exe, pm_exe, str(pm_path)) is None
+
+    authorized_count = mgr.authorize_catalog_apps()
+    assert authorized_count == len(sample_catalog_exes)
+
+    for exe_name, _, _ in sample_catalog_exes:
+        st = mgr.get_application(registered[exe_name]["application_id"])
+        assert st is not None and st["status"] == "AUTHORIZED"
+        assert st["permissions"][PERMISSION_ACTIVITY] is True
+        assert st["permissions"][PERMISSION_KEYBOARD] is True

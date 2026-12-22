@@ -71,7 +71,7 @@ def validate_reconciliation(
             f"App keyboard sum mismatch: total_key_presses={total_key_presses} != sum(app_kb_totals)={app_sum}"
         )
 
-    exp = expected_sections if expected_sections is not None else list(range(2, 15))
+    exp = expected_sections if expected_sections is not None else list(range(2, 12))
     if section_numbers != exp:
         errors.append(f"Section numbering invalid: expected {exp}, got {section_numbers}")
 

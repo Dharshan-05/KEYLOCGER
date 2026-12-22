@@ -41,7 +41,7 @@ def test_consolidated_pdf_contains_all_14_sections(tmp_path):
 
     assert result.pdf_path.exists()
     assert result.pdf_path.name == "Forensic_Report.pdf"
-    assert result.section_count == 14
+    assert result.section_count == 11
     assert result.page_count >= 2
     assert result.overall_health == "HEALTHY"
 

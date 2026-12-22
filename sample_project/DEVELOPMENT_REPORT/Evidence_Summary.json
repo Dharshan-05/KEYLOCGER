@@ -1,0 +1,64 @@
+{
+  "project_id": "SAMPLE-PROJECT-37D613",
+  "project_uuid": "SAMPLE-PROJECT-37D613",
+  "name": "sample_project",
+  "folder_name": "sample_project",
+  "root_path": "D:\\KEYLOCGER\\sample_project",
+  "registered_utc": "2026-12-20T18:47:56.824796+00:00",
+  "engine": "Python Game",
+  "technology_stack": "pygame>=2.5.0",
+  "classification": "CONFIRMED",
+  "reference_image_path": null,
+  "repository": {
+    "repo_id": "REPO-2D578F8549",
+    "repo_mode": "SEPARATE",
+    "repo_root": "D:\\KEYLOCGER",
+    "repo_name": "KEYLOCGER",
+    "branch": "main",
+    "head_sha": "UNBORN (no commits yet)",
+    "remote_url": null,
+    "remote_display": "LOCAL ONLY"
+  },
+  "inventory": {
+    "status": "COMPLETE",
+    "total_entries": 4,
+    "excluded_dirs": [
+      "DEVELOPMENT_REPORT (GDFO-managed legacy reports)"
+    ]
+  },
+  "report_version": 1,
+  "evidence_watermark": "86c6776eb443d87a",
+  "generated_utc": "2026-12-20T18:47:57.440763+00:00",
+  "generated_ist": "2026-12-21 00:17:57.440 IST",
+  "coverage_period": {
+    "start_utc": "2026-12-20T18:47:56.825801+00:00",
+    "end_utc": "2026-12-20T18:47:56.829797+00:00",
+    "start_ist": "2026-12-21 00:17:56.825 IST",
+    "end_ist": "2026-12-21 00:17:56.829 IST"
+  },
+  "confidence_summary": {
+    "VERIFIED": 3,
+    "CORROBORATED": 0,
+    "INFERRED": 0,
+    "UNKNOWN": 0
+  },
+  "reconciliation_totals": {
+    "sessions": 1,
+    "timeline_events": 3,
+    "keyboard_windows": 2,
+    "total_key_presses": 431,
+    "app_intervals": 2,
+    "distinct_apps": 2,
+    "file_changes": 0,
+    "code_diffs": 0,
+    "document_text_events": 1,
+    "terminal_events": 1,
+    "ai_events": 0,
+    "build_events": 1,
+    "unassigned_events_excluded": 0
+  },
+  "unassigned_events_excluded": 0,
+  "sessions_count": 1,
+  "events_count": 3,
+  "pdf_sha256": "7632636cf41311bf4c1bdf2ab3952a417404d61a6dc0c333e3bfb230bd0b5df8"
+}

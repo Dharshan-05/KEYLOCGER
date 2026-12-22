@@ -23,6 +23,7 @@ from gdfo.core.models import ConfidenceStatus
 from gdfo.core.security import SecurityPrivacyManager
 from gdfo.core.time_utils import now_bundle
 from gdfo.db.database import ForensicsDatabase
+from gdfo.monitoring.software_catalog import SOFTWARE_CATALOG, lookup_software_catalog
 
 PERMISSION_ACTIVITY = "ACTIVITY_MONITORING"
 PERMISSION_KEYBOARD = "KEYBOARD_METADATA"
@@ -119,11 +120,13 @@ def detect_integration_capabilities(exe_name: str, exe_path: str = "") -> dict[s
     """Return supported monitoring capabilities and exact-text integration status."""
     low = exe_name.strip().lower()
     exact_supported = low in EXACT_TEXT_SUPPORTED_EXES
+    cat = lookup_software_catalog(exe_name)
     return {
         PERMISSION_ACTIVITY: True,
         PERMISSION_KEYBOARD: True,
         PERMISSION_FILE: True,
         PERMISSION_EXACT_TEXT: exact_supported,
+        "category": cat.category if cat else "Other",
         "exact_text_reason": (
             "Supported via authorized workspace/document integration."
             if exact_supported
@@ -189,6 +192,12 @@ class ApplicationAccessManager:
         canon_path = _canonical_exe_path(exe_path, exe_name)
         ts = now_bundle(include_monotonic=False).utc_timestamp
         caps = detect_integration_capabilities(exe_name, canon_path)
+        cat = lookup_software_catalog(exe_name)
+        resolved_name = (
+            cat.display_name
+            if cat and app_name.strip().lower() in {exe_name.strip().lower(), Path(exe_name).stem.lower()}
+            else app_name
+        )
 
         with self._lock:
             row = self.db.fetch_one(
@@ -237,7 +246,7 @@ class ApplicationAccessManager:
                 """,
                 (
                     app_id,
-                    app_name,
+                    resolved_name,
                     exe_name,
                     canon_path,
                     pub,
@@ -252,7 +261,7 @@ class ApplicationAccessManager:
             self._ensure_default_permissions(app_id)
             return self.get_application(app_id)
 
-    def _scan_installed_start_menu_exes(self, limit: int = 80) -> list[tuple[str, str]]:
+    def _scan_installed_start_menu_exes(self, limit: int = 200) -> list[tuple[str, str]]:
         """Discover installed desktop apps from common Windows program folders safely."""
         found: list[tuple[str, str]] = []
         if sys.platform != "win32":
@@ -260,6 +269,7 @@ class ApplicationAccessManager:
         roots = [
             Path(os.environ.get("LOCALAPPDATA", "")) / "Programs",
             Path(os.environ.get("ProgramFiles", "C:/Program Files")),
+            Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)")),
         ]
         for root in roots:
             if not root.exists():
@@ -509,6 +519,10 @@ class ApplicationAccessManager:
             count += 1
         return count
 
+    def authorize_catalog_apps(self) -> int:
+        """Auto-authorize all discovered non-excluded apps from the 24-category master catalog."""
+        return self.authorize_selected_apps(list(SOFTWARE_CATALOG.keys()))
+
     def revoke_all_applications(self) -> int:
         """Revoke all currently authorized or paused applications."""
         count = 0
@@ -517,6 +531,35 @@ class ApplicationAccessManager:
                 self.revoke_application(str(app["application_id"]))
                 count += 1
         return count
+
+    def authorize_selected_apps(self, exe_names: list[str]) -> int:
+        """Auto-authorize discovered apps matching exe_names (respects explicit REVOKED/PAUSED)."""
+        targets = {n.strip().lower() for n in exe_names if n.strip()}
+        if not targets:
+            return 0
+        count = 0
+        for app in self.list_applications():
+            exe_name = str(app.get("executable_name") or "")
+            if not exe_name or self._is_excluded(exe_name):
+                continue
+            if exe_name.strip().lower() not in targets:
+                continue
+            if app.get("status") != "DISCOVERED":
+                continue
+            caps = app.get("capabilities") or {}
+            perms = {
+                PERMISSION_ACTIVITY: True,
+                PERMISSION_KEYBOARD: True,
+                PERMISSION_FILE: True,
+                PERMISSION_EXACT_TEXT: bool(caps.get(PERMISSION_EXACT_TEXT, False)),
+            }
+            self.set_permissions(str(app["application_id"]), perms)
+            count += 1
+        return count
+
+    def authorize_catalog_apps(self) -> int:
+        """Auto-authorize all discovered non-excluded apps from the 24-category master catalog."""
+        return self.authorize_selected_apps(list(SOFTWARE_CATALOG.keys()))
 
     def record_app_event(
         self,

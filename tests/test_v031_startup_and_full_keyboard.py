@@ -48,9 +48,9 @@ def test_track_full_keyboard_per_app_filtering_and_all_categories(tmp_path: Path
     mon.keyboard.enable_os_hook = False
 
     exe_auth = tmp_path / "Code.exe"
-    exe_unauth = tmp_path / "brave.exe"
+    exe_unauth = tmp_path / "custom_unauth_tool.exe"
     exe_auth.write_bytes(b"MZ-code")
-    exe_unauth.write_bytes(b"MZ-brave")
+    exe_unauth.write_bytes(b"MZ-unauth")
 
     app_auth = mon.app_access.register_manual_executable(exe_auth)
     mon.app_access.register_manual_executable(exe_unauth)
@@ -60,7 +60,7 @@ def test_track_full_keyboard_per_app_filtering_and_all_categories(tmp_path: Path
     assert mon.keyboard.is_running is True
 
     # Keystrokes in unauthorized app are NOT recorded when global mode is False
-    assert mon.keyboard.record_key_event(0x41, True, "brave.exe", exe_path=str(exe_unauth)) is False
+    assert mon.keyboard.record_key_event(0x41, True, "custom_unauth_tool.exe", exe_path=str(exe_unauth)) is False
 
     # Keystrokes across all physical categories in authorized app ARE recorded
     vks = [
@@ -102,3 +102,15 @@ def test_ui_exposes_track_full_keyboard_option(tmp_path: Path) -> None:
     dlg = ApplicationAuthorizationDialog(app, mon.app_access)
     assert "Track Full Keyboard" in dlg.chk_keyboard.text()
     assert "Application Activity Tracking" in dlg.chk_activity.text()
+
+
+def test_auto_start_monitoring_on_launch_config_persistence(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "auto_cfg.json"
+    cfg = AppConfig(
+        keyboard_consent_granted=True,
+        auto_start_monitoring_on_launch=True,
+    )
+    cfg.save(cfg_path)
+    loaded = AppConfig.load(cfg_path)
+    assert loaded.keyboard_consent_granted is True
+    assert loaded.auto_start_monitoring_on_launch is True

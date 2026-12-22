@@ -1,0 +1,20 @@
+FORENSIC REPORT — sample_project (SAMPLE-PROJECT-37D613)
+========================================================================
+Engine: Python Game | Languages: Python | Remote: LOCAL ONLY (LOCAL_ONLY (NO REMOTE))
+Report Version: v1 | Generated UTC: 2026-12-20T18:47:57.440763+00:00 | IST: 2026-12-21 00:17:57.440 IST
+Sessions: 1 | Keyboard Presses: 431 | App Intervals: 2 | Doc Text Events: 1
+
+SESSIONS
+- SES-C85DE6A9FD | ACTIVE (ACTIVE / PROVISIONAL) | Start: 2026-12-21 00:13:56 IST | Active: 240.6s
+
+APPLICATION ACTIVITY
+- Antigravity.exe: intervals=1, duration=60.0s, keys=148
+- python.exe: intervals=1, duration=180.0s, keys=283
+
+TERMINAL COMMANDS
+- 2026-12-20T18:47:56.826798+00:00 | pwsh | pytest -q (exit=0)
+
+AUTHORIZED DOCUMENT TEXT EVENTS
+- 2026-12-21 00:17:56.829 IST | notes.txt | TEXT_INSERTED | Sample forensic verification note
+
+RECONCILIATION: {"sessions": 1, "timeline_events": 3, "keyboard_windows": 2, "total_key_presses": 431, "app_intervals": 2, "distinct_apps": 2, "file_changes": 0, "code_diffs": 0, "document_text_events": 1, "terminal_events": 1, "ai_events": 0, "build_events": 1, "unassigned_events_excluded": 0}

@@ -77,16 +77,12 @@ def test_01_exact_diff_unicode_tamil_multiline_undo_redo_and_save(tmp_path):
     assert exp_data["reconstruction_complete"] is True
     assert len(exp_data["events"]) == 9
 
-    # Reports consistency
+    # Reports consistency (Document Recorder / Exact Text History removed from report UI/exports)
     res = ConsolidatedPDFGenerator(db).generate_report(output_dir=tmp_path / "reports")
     md = res.markdown_path.read_text(encoding="utf-8")
     txt = res.txt_path.read_text(encoding="utf-8")
-    assert "Exact Document Text History" in md
-    assert "EXACT DOCUMENT TEXT HISTORY" in txt
-    assert "Reconstructed Document Content" in md
-    assert "RECONSTRUCTED DOCUMENT CONTENT" in txt
-    assert "Hi வணக்கம்!\nLine 2\nLine 3\nSession2" in md
-    assert "Hi வணக்கம்!\nLine 2\nLine 3\nSession2" in txt
+    assert "Exact Document Text History" not in md
+    assert "EXACT DOCUMENT TEXT HISTORY" not in txt
     assert res.pdf_path.exists() and res.pdf_path.read_bytes().startswith(b"%PDF-")
     db.close()
 
@@ -115,26 +111,7 @@ def test_02_privacy_exclusions_block_env_outside_roots_and_secrets(tmp_path):
 
 
 def test_03_ui_exact_text_history_viewer_displays_text_and_diff(tmp_path):
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    app = QApplication.instance() or QApplication(sys.argv)
-    db = ForensicsDatabase(tmp_path / "ui_eth.db")
-    cfg = AppConfig()
-    cfg.database_path = str(tmp_path / "ui_eth.db")
-    doc = tmp_path / "story.txt"
-    doc.write_text("", encoding="utf-8")
+    from gdfo.ui.main_window import NAV_ITEMS
 
-    rec = AuthorizedTextRecorder(db, SecurityPrivacyManager(), authorized_roots=[tmp_path])
-    rec.record_document_diff("GLOBAL", doc, "", "Initial exact line", is_unsaved=True, cursor_pos=18)
-
-    win = ForensicsMainWindow(cfg, db)
-    win.refresh_all_views()
-    win.nav_list.setCurrentRow(6)  # Exact Text History
-    assert win.eth_tbl.rowCount() == 1
-    win.eth_tbl.selectRow(0)
-    app.processEvents()
-    assert "Initial exact line" in win.eth_full_viewer.toPlainText()
-    assert "Initial exact line" in win.eth_diff_viewer.toPlainText()
-    win._quitting = True
-    win.close()
-    db.close()
-    app.processEvents()
+    assert "Document Recorder" not in NAV_ITEMS
+    assert "Exact Text History" not in NAV_ITEMS

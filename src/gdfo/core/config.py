@@ -35,6 +35,26 @@ class AppConfig:
     keyboard_enabled: bool = False
     keyboard_consent_granted: bool = False
     global_keyboard_monitoring_enabled: bool = True
+    auto_start_monitoring_on_launch: bool = False
+    auto_authorize_selected_apps: bool = True
+    auto_track_apps: list[str] = field(
+        default_factory=lambda: [
+            "brave.exe",
+            "chrome.exe",
+            "msedge.exe",
+            "firefox.exe",
+            "Code.exe",
+            "Antigravity.exe",
+            "Antigravity IDE.exe",
+            "Antigravity-x64.exe",
+            "WindowsTerminal.exe",
+            "pwsh.exe",
+            "powershell.exe",
+            "cmd.exe",
+            "Cursor.exe",
+            "Notepad.exe",
+        ]
+    )
     keyboard_aggregate_interval_seconds: int = 60
     fn_vk_code: int | None = None
     content_tracking_consent_granted: bool = False
@@ -120,6 +140,9 @@ class AppConfig:
             keyboard_enabled=bool(kb.get("enabled", False)),
             keyboard_consent_granted=bool(kb.get("consent_granted", False)),
             global_keyboard_monitoring_enabled=bool(kb.get("global_monitoring_enabled", True)),
+            auto_start_monitoring_on_launch=bool(kb.get("auto_start_on_launch", False)),
+            auto_authorize_selected_apps=bool(raw.get("auto_authorize_selected_apps", True)),
+            auto_track_apps=list(raw.get("auto_track_apps", cls().auto_track_apps)),
             keyboard_aggregate_interval_seconds=int(kb.get("aggregate_interval_seconds", 60)),
             fn_vk_code=int(kb["fn_vk_code"]) if kb.get("fn_vk_code") is not None else None,
             content_tracking_consent_granted=bool(ct.get("consent_granted", False)),
@@ -141,12 +164,15 @@ class AppConfig:
             "log_dir": self.log_dir,
             "watched_roots": self.watched_roots,
             "approved_dev_apps": self.approved_dev_apps,
+            "auto_authorize_selected_apps": self.auto_authorize_selected_apps,
+            "auto_track_apps": self.auto_track_apps,
             "idle_threshold_seconds": self.idle_threshold_seconds,
             "retention_days": self.retention_days,
             "keyboard_analytics": {
                 "enabled": self.keyboard_enabled,
                 "consent_granted": self.keyboard_consent_granted,
                 "global_monitoring_enabled": self.global_keyboard_monitoring_enabled,
+                "auto_start_on_launch": self.auto_start_monitoring_on_launch,
                 "aggregate_interval_seconds": self.keyboard_aggregate_interval_seconds,
                 "fn_vk_code": self.fn_vk_code,
             },
