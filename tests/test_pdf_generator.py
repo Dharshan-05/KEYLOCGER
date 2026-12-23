@@ -9,6 +9,7 @@ from gdfo.core.security import SecurityPrivacyManager
 from gdfo.db.database import ForensicsDatabase
 from gdfo.monitoring.keyboard_analytics import KeyboardAnalyticsCollector
 from gdfo.reporting.pdf_generator import ConsolidatedPDFGenerator
+from reportlab.platypus.tableofcontents import TableOfContents
 
 
 class _DummyWin(BaseOSAdapter):
@@ -20,6 +21,56 @@ class _DummyWin(BaseOSAdapter):
 
     def get_idle_seconds(self):
         return 0.0
+
+
+def test_pdf_table_of_contents_lists_sections_and_optional_external_log(tmp_path, monkeypatch):
+    captured_toc_draws = []
+    original_draw_on = TableOfContents.drawOn
+
+    def capture_toc_draw(self, canvas, x, y, _sW=0):
+        captured_toc_draws.append((canvas.getPageNumber(), list(self._lastEntries)))
+        return original_draw_on(self, canvas, x, y, _sW)
+
+    monkeypatch.setattr(TableOfContents, "drawOn", capture_toc_draw)
+    ext_log = tmp_path / "external.log"
+    ext_log.write_text("authorized test fixture\n", encoding="utf-8")
+
+    db = ForensicsDatabase(tmp_path / "toc.db")
+    result = ConsolidatedPDFGenerator(db).generate_report(
+        output_dir=tmp_path / "reports",
+        external_log_path=ext_log,
+    )
+
+    toc_page, entries = captured_toc_draws[-1]
+    assert toc_page == 2
+    toc_titles = [entry[1] for entry in entries]
+    assert toc_titles == [
+        "1. Cover Page",
+        "2. Executive Summary",
+        "3. Monitoring Scope, Application Discovery & Authorization",
+        "4. Session Start/Stop History",
+        "5. Complete Timestamped Forensic Timeline",
+        "6. System-Wide Keyboard Analytics",
+        "7. Full 104-Key Keyboard Heatmap & Section Breakdown",
+        "8. Foreground Application Activity & Usage Intervals",
+        "9. Application-Wise Keyboard Statistics",
+        "10. Application Focus & Typing Speed Windows",
+        "11. Privacy Exclusions, Integration Availability & Authorization History",
+        "12. Linked External Keylogger Log",
+    ]
+    assert entries[0][2] == 1
+    assert entries[1][2] == 3
+    assert all(entry[2] > 0 for entry in entries)
+    assert result.pdf_path.exists()
+
+    missing_log_result = ConsolidatedPDFGenerator(db).generate_report(
+        output_dir=tmp_path / "reports_without_external_log",
+        external_log_path=tmp_path / "missing.log",
+    )
+    _, missing_log_entries = captured_toc_draws[-1]
+    assert [entry[1] for entry in missing_log_entries] == toc_titles[:-1]
+    assert missing_log_result.pdf_path.exists()
+    db.close()
 
 
 def test_consolidated_pdf_contains_all_14_sections(tmp_path):

@@ -178,8 +178,31 @@ class _ForensicDocTemplate(BaseDocTemplate):
         canvas.restoreState()
 
     def afterFlowable(self, flowable: Any) -> None:
-        if isinstance(flowable, Paragraph) and flowable.style.name == "ForensicH1":
-            self.notify("TOCEntry", (0, flowable.getPlainText(), self.page))
+        if isinstance(flowable, Paragraph) and flowable.style.name == "CoverTitle":
+            self.notify("TOCEntry", (0, "1. Cover Page", self.page))
+            return
+
+        paragraphs: list[Paragraph] = []
+
+        def collect_paragraphs(item: Any) -> None:
+            if isinstance(item, Paragraph):
+                paragraphs.append(item)
+            elif isinstance(item, KeepTogether):
+                for child in item._content:
+                    collect_paragraphs(child)
+            elif isinstance(item, Table):
+                for row in item._cellvalues:
+                    for cell in row:
+                        collect_paragraphs(cell)
+            elif isinstance(item, (list, tuple)):
+                for child in item:
+                    collect_paragraphs(child)
+
+        collect_paragraphs(flowable)
+        for paragraph in paragraphs:
+            if paragraph.style.name == "ForensicH1":
+                self.notify("TOCEntry", (0, paragraph.getPlainText(), self.page))
+                break
 
 
 def _fmt_ts_compact(ts_str: str | None) -> str:
@@ -472,8 +495,9 @@ class ConsolidatedPDFGenerator:
             )
             return tbl
 
-        def _section_banner(num: int, title: str, width: float = 493.0) -> Table:
-            hdr_tbl = Table([[Paragraph(f"{num}. {_esc(title)}", h1_style)]], colWidths=[width])
+        def _section_banner(num: int | None, title: str, width: float = 493.0) -> Table:
+            prefix = f"{num}. " if num is not None else ""
+            hdr_tbl = Table([[Paragraph(f"{prefix}{_esc(title)}", h1_style)]], colWidths=[width])
             hdr_tbl.setStyle(
                 TableStyle(
                     [
@@ -539,9 +563,24 @@ class ConsolidatedPDFGenerator:
 
         # Table of Contents (uses TOCTitle so it does not list itself)
         story.append(Paragraph("Table of Contents", toc_title_style))
-        toc_rule = Table([[""]], colWidths=[493])
-        toc_rule.setStyle(TableStyle([("LINEABOVE", (0, 0), (-1, 0), 1.5, CRIMSON), ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
-        story.append(toc_rule)
+        toc_header = Table([["SECTION", "PAGE"]], colWidths=[420, 73])
+        toc_header.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, -1), CHARCOAL),
+                    ("TEXTCOLOR", (0, 0), (-1, -1), colors.white),
+                    ("FONTNAME", (0, 0), (-1, -1), "Helvetica-Bold"),
+                    ("FONTSIZE", (0, 0), (-1, -1), 8),
+                    ("ALIGN", (1, 0), (1, 0), "RIGHT"),
+                    ("LINEBELOW", (0, 0), (-1, -1), 1.8, CRIMSON),
+                    ("TOPPADDING", (0, 0), (-1, -1), 5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 7),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+                ]
+            )
+        )
+        story.append(toc_header)
         toc = TableOfContents()
         toc.levelStyles = [ParagraphStyle(fontName="Helvetica", fontSize=9.5, name="TOCHeading0", leftIndent=6, leading=16, spaceAfter=2)]
         story.append(toc)
@@ -802,11 +841,15 @@ class ConsolidatedPDFGenerator:
         )
 
         if ext_log is not None:
+            if ext_log.exists:
+                story.append(KeepTogether([_section_banner(12, "Linked External Keylogger Log"), Spacer(1, 5)]))
+                ext_log_label = "File:"
+            else:
+                ext_log_label = "<b>Linked External Keylogger Log:</b>"
             story.append(
                 Paragraph(
-                    f"<b>Linked External Keylogger Log:</b> {_esc(ext_log.file_path)} | "
-                    f"Status: {_esc(ext_log.status)} | Size: {ext_log.file_size_bytes} B | "
-                    f"Lines: {ext_log.line_count} | Chars: {ext_log.char_count}",
+                    f"{ext_log_label} {_esc(ext_log.file_path)} | Status: {_esc(ext_log.status)} | "
+                    f"Size: {ext_log.file_size_bytes} B | Lines: {ext_log.line_count} | Chars: {ext_log.char_count}",
                     body_style,
                 )
             )
