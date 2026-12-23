@@ -44,7 +44,8 @@
   "reporting": {
     "report_dir_name": "FORENSIC_REPORTS",
     "include_markdown_companion": true,
-    "include_json_evidence": true
+    "include_json_evidence": true,
+    "external_keylogger_log_path": "D:\\KEYLOCGER\\src\\gdfo\\log.txt"
   },
   "security": {
     "scan_reports_for_secrets": true

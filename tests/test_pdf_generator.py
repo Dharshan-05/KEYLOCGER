@@ -40,7 +40,8 @@ def test_consolidated_pdf_contains_all_14_sections(tmp_path):
     result = gen.generate_report(output_dir=tmp_path / "reports")
 
     assert result.pdf_path.exists()
-    assert result.pdf_path.name == "Forensic_Report.pdf"
+    assert result.pdf_path.name.startswith("Forensic_Report_v1_")
+    assert result.pdf_path.suffix == ".pdf"
     assert result.section_count == 11
     assert result.page_count >= 2
     assert result.overall_health == "HEALTHY"
@@ -57,4 +58,50 @@ def test_consolidated_pdf_contains_all_14_sections(tmp_path):
     assert "Terminal Command History" not in md_text
     assert "AI-Assisted Development" not in md_text
     assert "Git Repository Analysis" not in md_text
+    db.close()
+
+
+def test_external_keylogger_log_linked_in_report(tmp_path):
+    import json
+    from gdfo.core.config import AppConfig
+
+    ext_log = tmp_path / "log.txt"
+    ext_log.write_text(
+        "helloKey.tabworldKey.backspaceKey.backspace\nspeed test\n",
+        encoding="utf-8",
+    )
+
+    db = ForensicsDatabase(tmp_path / "ext_pdf.db")
+    gen = ConsolidatedPDFGenerator(db)
+    result = gen.generate_report(
+        output_dir=tmp_path / "reports",
+        external_log_path=ext_log,
+    )
+
+    assert result.overall_health == "HEALTHY"
+    assert result.pdf_path.exists()
+    md_text = result.markdown_path.read_text(encoding="utf-8")
+    txt_text = result.txt_path.read_text(encoding="utf-8")
+    json_data = json.loads(result.json_path.read_text(encoding="utf-8"))
+
+    assert "## 8. External Keylogger Log Source" in md_text
+    assert "| Key.backspace | 2 |" in md_text
+    assert "| Key.tab | 1 |" in md_text
+    assert "speed test" in md_text
+    assert "EXTERNAL KEYLOGGER LOG" in txt_text
+    assert json_data["external_keylogger_log"]["status"] == "AVAILABLE"
+    assert json_data["external_keylogger_log"]["special_key_counts"]["Key.backspace"] == 2
+
+    # Missing external log degrades gracefully without failing report generation
+    missing_res = gen.generate_report(
+        output_dir=tmp_path / "reports_missing",
+        external_log_path=tmp_path / "does_not_exist.txt",
+    )
+    assert missing_res.overall_health == "HEALTHY"
+    missing_json = json.loads(missing_res.json_path.read_text(encoding="utf-8"))
+    assert missing_json["external_keylogger_log"]["status"] == "NOT_FOUND"
+
+    # Default config points to D:\KEYLOCGER\src\gdfo\log.txt
+    cfg = AppConfig.load("config/default_config.json")
+    assert cfg.external_keylogger_log_path == r"D:\KEYLOCGER\src\gdfo\log.txt"
     db.close()

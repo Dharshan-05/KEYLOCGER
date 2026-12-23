@@ -57,6 +57,7 @@ class AppConfig:
     )
     keyboard_aggregate_interval_seconds: int = 60
     fn_vk_code: int | None = None
+    keyboard_listener_backend: str = "auto"
     content_tracking_consent_granted: bool = False
     content_tracking_apps: list[str] = field(
         default_factory=lambda: [
@@ -71,6 +72,7 @@ class AppConfig:
     report_dir_name: str = "FORENSIC_REPORTS"
     include_markdown_companion: bool = True
     include_json_evidence: bool = True
+    external_keylogger_log_path: str | None = None
     scan_reports_for_secrets: bool = True
     excluded_apps: list[str] = field(
         default_factory=lambda: [
@@ -145,11 +147,13 @@ class AppConfig:
             auto_track_apps=list(raw.get("auto_track_apps", cls().auto_track_apps)),
             keyboard_aggregate_interval_seconds=int(kb.get("aggregate_interval_seconds", 60)),
             fn_vk_code=int(kb["fn_vk_code"]) if kb.get("fn_vk_code") is not None else None,
+            keyboard_listener_backend=str(kb.get("listener_backend", "auto")),
             content_tracking_consent_granted=bool(ct.get("consent_granted", False)),
             content_tracking_apps=list(ct.get("selected_apps", cls().content_tracking_apps)),
             report_dir_name=rep.get("report_dir_name", "FORENSIC_REPORTS"),
             include_markdown_companion=bool(rep.get("include_markdown_companion", True)),
             include_json_evidence=bool(rep.get("include_json_evidence", True)),
+            external_keylogger_log_path=rep.get("external_keylogger_log_path"),
             scan_reports_for_secrets=bool(sec.get("scan_reports_for_secrets", True)),
         )
 
@@ -175,6 +179,7 @@ class AppConfig:
                 "auto_start_on_launch": self.auto_start_monitoring_on_launch,
                 "aggregate_interval_seconds": self.keyboard_aggregate_interval_seconds,
                 "fn_vk_code": self.fn_vk_code,
+                "listener_backend": self.keyboard_listener_backend,
             },
             "content_tracking": {
                 "consent_granted": self.content_tracking_consent_granted,
@@ -184,6 +189,7 @@ class AppConfig:
                 "report_dir_name": self.report_dir_name,
                 "include_markdown_companion": self.include_markdown_companion,
                 "include_json_evidence": self.include_json_evidence,
+                "external_keylogger_log_path": self.external_keylogger_log_path,
             },
             "security": {
                 "scan_reports_for_secrets": self.scan_reports_for_secrets,

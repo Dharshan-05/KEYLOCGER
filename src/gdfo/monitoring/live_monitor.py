@@ -74,6 +74,7 @@ class LiveDevelopmentMonitor:
             os_adapter=os_adapter,
             fn_vk_code=config.fn_vk_code,
             app_filter=self.is_keyboard_tracking_allowed,
+            listener_backend=config.keyboard_listener_backend,
         )
         self._poll_thread: threading.Thread | None = None
         self._stop_event = threading.Event()

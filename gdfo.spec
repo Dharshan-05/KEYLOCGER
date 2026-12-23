@@ -8,11 +8,16 @@ datas = [
 binaries = []
 hiddenimports = [
     "gdfo",
+    "gdfo.keypen",
     "gdfo.adapters.windows",
     "gdfo.adapters.windows_startup",
     "gdfo.monitoring.app_access_manager",
     "gdfo.ui.app_access_page",
     "psutil",
+    "pynput",
+    "pynput.keyboard",
+    "pynput.keyboard._win32",
+    "pynput.mouse._win32",
     "tzdata",
     "zoneinfo",
 ]

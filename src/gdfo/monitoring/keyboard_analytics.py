@@ -13,6 +13,7 @@ import time
 import uuid
 from collections import Counter
 from dataclasses import dataclass, field
+from typing import Any, Callable
 
 from gdfo.adapters.base import BaseOSAdapter
 from gdfo.analysis.evidence_engine import EvidenceEngine
@@ -167,6 +168,124 @@ def classify_vk_code(vk_code: int, is_extended: bool = False, fn_vk_code: int | 
     return "UNKNOWN", "UNKNOWN"
 
 
+_PYNPUT_SPECIAL_VK_MAP: dict[str, tuple[int, bool]] = {
+    "space": (0x20, False),
+    "shift": (0xA0, False),
+    "shift_l": (0xA0, False),
+    "shift_r": (0xA1, False),
+    "ctrl": (0xA2, False),
+    "ctrl_l": (0xA2, False),
+    "ctrl_r": (0xA3, True),
+    "alt": (0xA4, False),
+    "alt_l": (0xA4, False),
+    "alt_r": (0xA5, True),
+    "alt_gr": (0xA5, True),
+    "cmd": (0x5B, True),
+    "cmd_l": (0x5B, True),
+    "cmd_r": (0x5C, True),
+    "menu": (0x5D, True),
+    "enter": (0x0D, False),
+    "return": (0x0D, False),
+    "backspace": (0x08, False),
+    "tab": (0x09, False),
+    "caps_lock": (0x14, False),
+    "esc": (0x1B, False),
+    "escape": (0x1B, False),
+    "print_screen": (0x2C, False),
+    "scroll_lock": (0x91, False),
+    "pause": (0x13, False),
+    "num_lock": (0x90, False),
+    "insert": (0x2D, True),
+    "delete": (0x2E, True),
+    "home": (0x24, True),
+    "end": (0x23, True),
+    "page_up": (0x21, True),
+    "page_down": (0x22, True),
+    "up": (0x26, True),
+    "down": (0x28, True),
+    "left": (0x25, True),
+    "right": (0x27, True),
+    **{f"f{i}": (0x6F + i, False) for i in range(1, 13)},
+}
+
+_PYNPUT_EXTENDED_VKS: frozenset[int] = frozenset(
+    {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C, 0x5D, 0xA3, 0xA5}
+)
+
+_PYNPUT_CHAR_VK_MAP: dict[str, int] = {
+    " ": 0x20,
+    "\t": 0x09,
+    "\n": 0x0D,
+    "\r": 0x0D,
+    "`": 0xC0, "~": 0xC0,
+    "-": 0xBD, "_": 0xBD,
+    "=": 0xBB, "+": 0xBB,
+    "[": 0xDB, "{": 0xDB,
+    "]": 0xDD, "}": 0xDD,
+    "\\": 0xDC, "|": 0xDC,
+    ";": 0xBA, ":": 0xBA,
+    "'": 0xDE, '"': 0xDE,
+    ",": 0xBC, "<": 0xBC,
+    ".": 0xBE, ">": 0xBE,
+    "/": 0xBF, "?": 0xBF,
+    "!": 0x31, "@": 0x32, "#": 0x33, "$": 0x34, "%": 0x35,
+    "^": 0x36, "&": 0x37, "*": 0x38, "(": 0x39, ")": 0x30,
+}
+
+
+def resolve_pynput_key_to_vk(key: Any, fn_vk_code: int | None = None) -> tuple[int, bool] | None:
+    """Translate a pynput Key/KeyCode (or compatible string/int) into (vk_code, is_extended).
+
+    Never logs or reconstructs raw global text streams; converts keys solely to physical VK metadata.
+    """
+    if isinstance(key, bool):
+        return None
+    if isinstance(key, int):
+        return (key, key in _PYNPUT_EXTENDED_VKS) if key > 0 else None
+
+    vk_attr = getattr(key, "vk", None)
+    if vk_attr is None and hasattr(key, "value"):
+        vk_attr = getattr(key.value, "vk", None)
+    if isinstance(vk_attr, int) and vk_attr > 0:
+        if fn_vk_code is not None and vk_attr == fn_vk_code:
+            return vk_attr, False
+        key_name = str(getattr(key, "name", "") or "").strip().lower()
+        if key_name in _PYNPUT_SPECIAL_VK_MAP:
+            mapped_vk, mapped_ext = _PYNPUT_SPECIAL_VK_MAP[key_name]
+            return mapped_vk, mapped_ext
+        return vk_attr, (vk_attr in _PYNPUT_EXTENDED_VKS)
+
+    name_attr = getattr(key, "name", None)
+    if isinstance(name_attr, str) and name_attr.strip().lower() in _PYNPUT_SPECIAL_VK_MAP:
+        return _PYNPUT_SPECIAL_VK_MAP[name_attr.strip().lower()]
+
+    char_attr = getattr(key, "char", None)
+    if isinstance(char_attr, str) and len(char_attr) == 1:
+        up = char_attr.upper()
+        if "A" <= up <= "Z" or "0" <= up <= "9":
+            return ord(up), False
+        if char_attr in _PYNPUT_CHAR_VK_MAP:
+            return _PYNPUT_CHAR_VK_MAP[char_attr], False
+
+    if isinstance(key, str):
+        token = key.strip()
+        if len(token) >= 3 and ((token[0] == "'" and token[-1] == "'") or (token[0] == '"' and token[-1] == '"')):
+            token = token[1:-1]
+        low = token.lower()
+        if low.startswith("key."):
+            low = low[4:]
+        if low in _PYNPUT_SPECIAL_VK_MAP:
+            return _PYNPUT_SPECIAL_VK_MAP[low]
+        if len(token) == 1:
+            up = token.upper()
+            if "A" <= up <= "Z" or "0" <= up <= "9":
+                return ord(up), False
+            if token in _PYNPUT_CHAR_VK_MAP:
+                return _PYNPUT_CHAR_VK_MAP[token], False
+
+    return None
+
+
 def is_sensitive_context(process_name: str, window_title: str) -> bool:
     """Detect credential/security contexts where collection must be suspended."""
     proc = (process_name or "").lower()
@@ -205,6 +324,7 @@ class KeyboardAnalyticsCollector:
         enable_os_hook: bool = True,
         fn_vk_code: int | None = None,
         app_filter: Callable[[str, str], bool] | None = None,
+        listener_backend: str = "auto",
     ) -> None:
         self.db = db
         self.security = security
@@ -212,6 +332,11 @@ class KeyboardAnalyticsCollector:
         self.enable_os_hook = enable_os_hook
         self.fn_vk_code = fn_vk_code
         self.app_filter = app_filter
+        norm_backend = (listener_backend or "auto").strip().lower()
+        self._listener_backend = norm_backend if norm_backend in ("auto", "wh_keyboard_ll", "pynput", "none") else "auto"
+        self._active_listener_backend = "NONE"
+        self._listener_lock = threading.Lock()
+        self._pynput_listener: Any | None = None
         self.fn_detectable, self.fn_status_text = detect_fn_hardware_capability(fn_vk_code)
         self._logger = logging.getLogger("gdfo.keyboard")
         self._evidence_engine = EvidenceEngine(db)
@@ -317,6 +442,7 @@ class KeyboardAnalyticsCollector:
                 "last_activity_ist": self._last_activity_ist,
                 "fn_detectable": self.fn_detectable,
                 "fn_status_text": self.fn_status_text,
+                "listener_backend": self._active_listener_backend,
                 "app_live_rows": [
                     [
                         app_n,
@@ -375,21 +501,92 @@ class KeyboardAnalyticsCollector:
             self._last_error = None
             self._db_write_status = "PENDING"
 
-        if self.enable_os_hook and platform.system().lower() == "windows":
-            ok_hook = self._start_windows_hook()
-            if not ok_hook:
+        if self.enable_os_hook and self._listener_backend != "none":
+            with self._listener_lock:
+                started_backend = self._start_single_listener()
+            if not started_backend:
                 self._running = False
                 self._tracking_state = "STOPPED"
                 self._collector_health = "ERROR"
-                self._last_error = self._limitation_note or "Failed to initialize WH_KEYBOARD_LL hook."
+                self._active_listener_backend = "NONE"
+                self._last_error = self._limitation_note or "Failed to initialize keyboard listener."
                 self._logger.error("Hook start failed: %s", self._last_error)
                 return False, self._last_error
+            self._active_listener_backend = started_backend
             self._collector_health = "HOOK_INSTALLED_AWAITING_EVENTS"
-            self._logger.info("WH_KEYBOARD_LL installed; awaiting real physical events.")
+            self._logger.info("%s installed; awaiting real physical events.", started_backend)
         else:
+            self._active_listener_backend = "IN_MEMORY"
             self._collector_health = "IN_MEMORY_READY"
 
         return True, "SYSTEM-WIDE KEYBOARD TRACKING ACTIVE"
+
+    @property
+    def active_listener_backend(self) -> str:
+        return self._active_listener_backend
+
+    def _start_single_listener(self) -> str | None:
+        """Start exactly one OS keyboard listener, reusing WH_KEYBOARD_LL when available."""
+        # Reuse existing active listener if already running (prevent duplicate listeners)
+        if self._hook_installed or (self._hook_thread is not None and self._hook_thread.is_alive()):
+            return "WH_KEYBOARD_LL"
+        if self._pynput_listener is not None:
+            return "PYNPUT"
+
+        is_win = platform.system().lower() == "windows"
+        if self._listener_backend in ("auto", "wh_keyboard_ll") and is_win:
+            if self._start_windows_hook():
+                return "WH_KEYBOARD_LL"
+            if self._listener_backend == "wh_keyboard_ll":
+                return None
+
+        if self._listener_backend in ("auto", "pynput"):
+            if self._start_pynput_listener():
+                return "PYNPUT"
+
+        if not self._limitation_note:
+            self._limitation_note = f"No supported keyboard listener backend available ({self._listener_backend})."
+        return None
+
+    def _start_pynput_listener(self) -> bool:
+        """Start optional pynput.keyboard.Listener fallback ONLY when WH_KEYBOARD_LL is not active."""
+        if self._hook_installed or self._pynput_listener is not None:
+            return True
+        try:
+            from pynput.keyboard import Listener as PynputListener  # type: ignore[import-not-found]
+        except Exception as exc:
+            self._limitation_note = f"pynput listener unavailable: {exc}"
+            self._last_error = self._limitation_note
+            return False
+
+        try:
+            listener = PynputListener(
+                on_press=lambda k: self.handle_pynput_key_event(k, True, from_internal_listener=True),
+                on_release=lambda k: self.handle_pynput_key_event(k, False, from_internal_listener=True),
+            )
+            listener.start()
+            self._pynput_listener = listener
+            return True
+        except Exception as exc:
+            self._limitation_note = f"Failed to start pynput keyboard listener: {exc}"
+            self._last_error = self._limitation_note
+            self._pynput_listener = None
+            return False
+
+    def _stop_pynput_listener(self) -> None:
+        listener = self._pynput_listener
+        self._pynput_listener = None
+        if listener is None:
+            return
+        try:
+            stop_fn = getattr(listener, "stop", None)
+            if callable(stop_fn):
+                stop_fn()
+            join_fn = getattr(listener, "join", None)
+            if callable(join_fn):
+                join_fn(timeout=2.0)
+        except Exception as exc:
+            self._logger.warning("Error stopping pynput listener cleanly: %s", exc)
 
     def _start_windows_hook(self) -> bool:
         if self._hook_thread is not None and self._hook_thread.is_alive():
@@ -420,6 +617,23 @@ class KeyboardAnalyticsCollector:
         self._hook_installed = False
         self._hook_cb = None
 
+    def _resolve_foreground_context(self, now_m: float) -> tuple[str, str, int | None, str]:
+        """Resolve and briefly cache foreground app identity for accurate event attribution."""
+        if now_m - self._cached_app_ts > 0.05 or not self._cached_app_ts:
+            win = self.os_adapter.get_active_window()
+            if win and win.process_name and win.pid and win.exe_path:
+                self._cached_app = win.process_name
+                self._cached_exe = win.exe_path
+                self._cached_pid = win.pid
+                self._cached_title = win.window_title_redacted
+            else:
+                self._cached_app = "UNKNOWN"
+                self._cached_exe = ""
+                self._cached_pid = None
+                self._cached_title = ""
+            self._cached_app_ts = now_m
+        return self._cached_app, self._cached_exe, self._cached_pid, self._cached_title
+
     def _consumer_loop(self) -> None:
         """Process queued raw VK events off the WH_KEYBOARD_LL thread so the OS hook never times out."""
         while True:
@@ -433,29 +647,84 @@ class KeyboardAnalyticsCollector:
                 self._callback_seen = True
                 self._collector_health = "HEALTHY (RECEIVING_EVENTS)"
                 self._logger.info("First WH_KEYBOARD_LL callback event received by consumer worker.")
-            if now_m - self._cached_app_ts > 0.05:
-                win = self.os_adapter.get_active_window()
-                if win and win.process_name and win.pid and win.exe_path:
-                    self._cached_app = win.process_name
-                    self._cached_exe = win.exe_path
-                    self._cached_pid = win.pid
-                    self._cached_title = win.window_title_redacted
-                else:
-                    self._cached_app = "UNKNOWN"
-                    self._cached_exe = ""
-                    self._cached_pid = None
-                    self._cached_title = ""
-                self._cached_app_ts = now_m
+            app_n, exe_p, pid_v, title_v = self._resolve_foreground_context(now_m)
             self.record_key_event(
                 vk,
                 is_down,
-                self._cached_app,
-                window_title=self._cached_title,
-                exe_path=self._cached_exe,
-                pid=self._cached_pid,
+                app_n,
+                window_title=title_v,
+                exe_path=exe_p,
+                pid=pid_v,
                 monotonic_now=now_m,
                 is_extended=is_ext,
             )
+
+    def handle_pynput_key_event(
+        self,
+        key: Any,
+        is_key_down: bool,
+        *,
+        app_name: str | None = None,
+        window_title: str = "",
+        exe_path: str = "",
+        pid: int | None = None,
+        monotonic_now: float | None = None,
+        from_internal_listener: bool = False,
+    ) -> bool:
+        """Consume a pynput-compatible key press/release event through GDFO's aggregate collector.
+
+        Never writes global typed characters to log.txt; converts to VK metadata and respects
+        consent, pause/stop, app authorization, and credential-context suspension.
+        """
+        try:
+            if not self._running or self._paused:
+                return False
+            if not from_internal_listener and self._hook_installed:
+                # Prevent duplicate event recording when native WH_KEYBOARD_LL is already active.
+                return False
+
+            now_m = monotonic_now if monotonic_now is not None else time.monotonic()
+            resolved = resolve_pynput_key_to_vk(key, fn_vk_code=self.fn_vk_code)
+            vk_code, is_ext = resolved if resolved is not None else (0, False)
+
+            if app_name is None:
+                c_app, c_exe, c_pid, c_title = self._resolve_foreground_context(now_m)
+                eff_app = c_app
+                eff_exe = exe_path or c_exe
+                eff_pid = pid if pid is not None else c_pid
+                eff_title = window_title or c_title
+            else:
+                eff_app = app_name
+                eff_exe = exe_path
+                eff_pid = pid
+                eff_title = window_title
+
+            recorded = self.record_key_event(
+                vk_code,
+                is_key_down,
+                eff_app,
+                window_title=eff_title,
+                exe_path=eff_exe,
+                pid=eff_pid,
+                monotonic_now=now_m,
+                is_extended=is_ext,
+            )
+            if recorded and not self._callback_seen:
+                self._callback_seen = True
+                self._collector_health = "HEALTHY (RECEIVING_EVENTS)"
+            return recorded
+        except Exception as exc:
+            self._last_error = f"pynput event handling error: {exc}"
+            self._logger.warning("%s", self._last_error)
+            return False
+
+    def on_pynput_press(self, key: Any) -> bool:
+        """Drop-in pynput Listener(on_press=...) callback routed through GDFO aggregate analytics."""
+        return self.handle_pynput_key_event(key, True)
+
+    def on_pynput_release(self, key: Any) -> bool:
+        """Drop-in pynput Listener(on_release=...) callback routed through GDFO aggregate analytics."""
+        return self.handle_pynput_key_event(key, False)
 
     def _windows_hook_loop(self) -> None:
         """Dedicated background worker running Win32 WH_KEYBOARD_LL message pump."""
@@ -546,13 +815,16 @@ class KeyboardAnalyticsCollector:
         self._paused = False
         self._tracking_state = "STOPPED"
         self._collector_health = "STOPPED"
+        self._active_listener_backend = "NONE"
         self._suspended_sensitive = False
         with self._lock:
             self._pressed_mono.clear()
             self._ctrl_down = False
             self._alt_down = False
             self._shift_down = False
-        self._stop_windows_hook()
+        with self._listener_lock:
+            self._stop_windows_hook()
+            self._stop_pynput_listener()
         return self.flush(project_id=project_id, session_id=session_id)
 
     def record_key_event(
@@ -573,14 +845,15 @@ class KeyboardAnalyticsCollector:
             return False
         if not self.security.has_keyboard_consent():
             return False
-        if self.app_filter is not None and not self.app_filter(app_name, exe_path):
-            return False
 
         # Suspend collection in excluded apps or detectable credential/security contexts
         if self.security.is_app_excluded(app_name) or is_sensitive_context(app_name, window_title):
             with self._lock:
                 self._suspended_sensitive = True
                 self._collector_health = "SUSPENDED (CREDENTIAL_CONTEXT)"
+            return False
+
+        if self.app_filter is not None and not self.app_filter(app_name, exe_path):
             return False
 
         now_m = monotonic_now if monotonic_now is not None else time.monotonic()
@@ -737,6 +1010,19 @@ class KeyboardAnalyticsCollector:
 
         if pending_events:
             with self.db.transaction() as conn:
+                candidate_sids = {ev[2] for ev in pending_events if ev[2] is not None}
+                valid_sids: set[str] = set()
+                if candidate_sids:
+                    placeholders = ",".join("?" for _ in candidate_sids)
+                    rows = conn.execute(
+                        f"SELECT session_id FROM sessions WHERE session_id IN ({placeholders})",
+                        tuple(candidate_sids),
+                    ).fetchall()
+                    valid_sids = {r[0] for r in rows}
+                sanitized_events = [
+                    ev if (ev[2] is None or ev[2] in valid_sids) else (*ev[:2], None, *ev[3:])
+                    for ev in pending_events
+                ]
                 conn.executemany(
                     """
                     INSERT OR IGNORE INTO keyboard_events (
@@ -745,11 +1031,16 @@ class KeyboardAnalyticsCollector:
                         modifier_state, utc_timestamp, ist_timestamp, attribution_status, dedup_key
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    pending_events,
+                    sanitized_events,
                 )
 
         if not buckets:
             return []
+
+        if session_id is not None:
+            row = self.db.fetch_one("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,))
+            if row is None:
+                session_id = None
 
         ts = now_bundle(include_monotonic=False)
         now_m = time.monotonic()

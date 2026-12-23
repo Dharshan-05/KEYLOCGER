@@ -8,6 +8,7 @@ import os
 import platform
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,7 @@ from gdfo.monitoring.keyboard_layout import (
     query_filtered_keyboard_analytics,
 )
 from gdfo.monitoring.text_recorder import AuthorizedTextRecorder
+from gdfo.reporting.external_log_reader import ExternalKeyloggerLogSummary, load_external_keylogger_log
 from gdfo.reporting.report_model import (
     EvidenceAvailability,
     classify_section_status,
@@ -326,6 +328,7 @@ class ConsolidatedPDFGenerator:
         excluded_apps: list[str] | None = None,
         fn_detectable: bool | None = None,
         fn_supported: bool = True,
+        external_log_path: Path | str | None = None,
     ) -> GeneratedReportResult:
         """Build the consolidated 14-section PDF/Markdown/TXT/JSON report atomically."""
         ts = now_bundle(include_monotonic=False)
@@ -335,15 +338,19 @@ class ConsolidatedPDFGenerator:
         history_dir.mkdir(parents=True, exist_ok=True)
 
         scope_id = "GLOBAL"
-        pdf_path = report_dir / "Forensic_Report.pdf"
-        md_path = (report_dir / "Forensic_Report.md") if include_markdown else None
-        txt_path = report_dir / "Forensic_Report.txt"
-        json_path = (report_dir / "Evidence_Summary.json") if include_json else None
-        last_updated_path = report_dir / "Last_Updated.txt"
-
         watermark = compute_evidence_watermark(self.db)
         prev_cnt_row = self.db.fetch_one("SELECT COUNT(*) AS cnt FROM reports")
         effective_version = report_version or ((int(prev_cnt_row["cnt"]) if prev_cnt_row else 0) + 1)
+
+        file_tag = f"v{effective_version}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        if (report_dir / f"Forensic_Report_{file_tag}.pdf").exists():
+            file_tag = f"{file_tag}_{uuid.uuid4().hex[:6]}"
+
+        pdf_path = report_dir / f"Forensic_Report_{file_tag}.pdf"
+        md_path = (report_dir / f"Forensic_Report_{file_tag}.md") if include_markdown else None
+        txt_path = report_dir / f"Forensic_Report_{file_tag}.txt"
+        json_path = (report_dir / f"Evidence_Summary_{file_tag}.json") if include_json else None
+        last_updated_path = report_dir / "Last_Updated.txt"
 
         sessions = self.db.fetch_all("SELECT * FROM sessions ORDER BY start_utc ASC")
         timeline = self.timeline_engine.build_timeline(limit=500)
@@ -357,6 +364,7 @@ class ConsolidatedPDFGenerator:
         doc_text_events = self.db.fetch_all("SELECT * FROM document_text_events ORDER BY sequence_no ASC, utc_timestamp ASC")
         evidence_rows = self.db.fetch_all("SELECT * FROM evidence_sources ORDER BY collected_at_utc ASC")
         conf_summary = self.evidence_manager.get_confidence_summary()
+        ext_log = load_external_keylogger_log(external_log_path)
 
         has_interrupted = any(s["state"] == "INTERRUPTED" for s in sessions)
         effective_sessions: list[dict[str, Any]] = []
@@ -781,6 +789,27 @@ class ConsolidatedPDFGenerator:
             [115, 105, 128, 145],
         )
 
+        if ext_log is not None:
+            story.append(
+                Paragraph(
+                    f"<b>Linked External Keylogger Log:</b> {_esc(ext_log.file_path)} | "
+                    f"Status: {_esc(ext_log.status)} | Size: {ext_log.file_size_bytes} B | "
+                    f"Lines: {ext_log.line_count} | Chars: {ext_log.char_count}",
+                    body_style,
+                )
+            )
+            if ext_log.sha256:
+                story.append(Paragraph(f"SHA-256: {_esc(ext_log.sha256)} | Modified (UTC): {_esc(ext_log.modified_utc)}", body_style))
+            if ext_log.special_key_counts:
+                top_tokens = ", ".join(f"{k}={v}" for k, v in list(ext_log.special_key_counts.items())[:12])
+                story.append(Paragraph(f"Special Key Tokens: {_esc(top_tokens)}", body_style))
+            if ext_log.preview_lines:
+                ext_tbl_rows = [["Line #", "External Keylogger Log Content"]]
+                for idx, ln in enumerate(ext_log.preview_lines[:15], start=1):
+                    ext_tbl_rows.append([str(idx), ln])
+                story.append(_styled_table(ext_tbl_rows, [45, 448]))
+                story.append(Spacer(1, 8))
+
         recon_res = validate_reconciliation(
             total_key_presses=total_keys,
             per_key_counts=agg_heatmap,
@@ -832,6 +861,7 @@ class ConsolidatedPDFGenerator:
                     recon_res=recon_res,
                     reg_apps=reg_apps,
                     auth_hist=auth_hist,
+                    ext_log=ext_log,
                 )
                 tmp_md.write_text(md_content, encoding="utf-8")
 
@@ -857,6 +887,7 @@ class ConsolidatedPDFGenerator:
                 recon_res=recon_res,
                 reg_apps=reg_apps,
                 auth_hist=auth_hist,
+                ext_log=ext_log,
             )
             tmp_txt.write_text(txt_content, encoding="utf-8")
 
@@ -886,6 +917,7 @@ class ConsolidatedPDFGenerator:
                             "availability": availability,
                             "confidence_summary": conf_summary,
                             "reconciliation": reconciliation,
+                            "external_keylogger_log": ext_log.to_dict() if ext_log is not None else None,
                         },
                         indent=2,
                         ensure_ascii=False,
@@ -1022,6 +1054,7 @@ class ConsolidatedPDFGenerator:
         recon_res: Any,
         reg_apps: list[dict[str, Any]] | None = None,
         auth_hist: list[dict[str, Any]] | None = None,
+        ext_log: ExternalKeyloggerLogSummary | None = None,
     ) -> str:
         sess_lines = "\n".join(
             f"| {s['session_id']} | {s['state']} ({s['duration_label']}) | {s.get('synced_start_ist') or s['start_ist']} | {s.get('synced_stop_ist') or s.get('stop_ist') or '-'} | {s['effective_active_seconds']:.1f}s |"
@@ -1122,6 +1155,29 @@ class ConsolidatedPDFGenerator:
                 f"- **Registered Applications:** {len(reg_apps or [])}",
                 f"- **Authorization Audit Events:** {len(auth_hist or [])}",
                 "",
+                *(
+                    [
+                        "## 8. External Keylogger Log Source",
+                        f"- **Path:** `{ext_log.file_path}`",
+                        f"- **Status:** {ext_log.status} | **Size:** {ext_log.file_size_bytes} B | **Lines:** {ext_log.line_count} | **Chars:** {ext_log.char_count}",
+                        f"- **SHA-256:** `{ext_log.sha256 or '-'}` | **Modified (UTC):** {ext_log.modified_utc or '-'}",
+                        "### Special Key Tokens",
+                        "| Token | Count |",
+                        "| :--- | :--- |",
+                        *(
+                            [f"| {k} | {v} |" for k, v in ext_log.special_key_counts.items()]
+                            or ["| (none) | 0 |"]
+                        ),
+                        "",
+                        "### Log Preview",
+                        "```text",
+                        *(ext_log.preview_lines or ["(empty or unavailable)"]),
+                        "```",
+                        "",
+                    ]
+                    if ext_log is not None
+                    else []
+                ),
             ]
         )
 
@@ -1149,6 +1205,7 @@ class ConsolidatedPDFGenerator:
         recon_res: Any,
         reg_apps: list[dict[str, Any]] | None = None,
         auth_hist: list[dict[str, Any]] | None = None,
+        ext_log: ExternalKeyloggerLogSummary | None = None,
     ) -> str:
         app_txt_lines = "\n".join(
             f"- {an}: intervals={info['intervals']}, duration="
@@ -1213,6 +1270,20 @@ class ConsolidatedPDFGenerator:
                 "",
                 f"RECONCILIATION_PASSED={recon_res.passed}",
                 f"ERRORS={'; '.join(recon_res.errors) or 'None'}",
+                *(
+                    [
+                        "",
+                        "EXTERNAL KEYLOGGER LOG",
+                        f"Path: {ext_log.file_path}",
+                        f"Status: {ext_log.status} | Size: {ext_log.file_size_bytes} B | Lines: {ext_log.line_count} | Chars: {ext_log.char_count}",
+                        f"SHA-256: {ext_log.sha256 or '-'} | Modified (UTC): {ext_log.modified_utc or '-'}",
+                        "Special Key Tokens: "
+                        + (", ".join(f"{k}={v}" for k, v in ext_log.special_key_counts.items()) or "(none)"),
+                        *(ext_log.preview_lines or ["(empty or unavailable)"]),
+                    ]
+                    if ext_log is not None
+                    else []
+                ),
                 "",
             ]
         )

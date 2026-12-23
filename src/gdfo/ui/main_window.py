@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -45,7 +47,7 @@ from gdfo.adapters.windows_startup import WindowsStartupManager
 from gdfo.analysis.evidence_manager import EvidenceConfidenceManager
 from gdfo.analysis.timeline_engine import TimelineReconstructionEngine
 from gdfo.core.config import AppConfig
-from gdfo.core.paths import get_resource_path
+from gdfo.core.paths import get_persistent_data_dir, get_resource_path, is_frozen
 from gdfo.core.security import SecurityPrivacyManager
 from gdfo.db.database import ForensicsDatabase
 from gdfo.monitoring.document_recorder import ProjectDocumentRecorder
@@ -114,6 +116,8 @@ class ForensicsMainWindow(QMainWindow):
         self._editor_loading: bool = False
         self._kb_heatmap_cards: dict[str, QLabel] = {}
         self._quitting: bool = False
+        self._keypen_proc: subprocess.Popen | None = None
+        self._keypen_listener: object | None = None
 
         self.setWindowTitle("GDFO — Global Digital Forensics & Observation")
         self.resize(1360, 860)
@@ -276,8 +280,6 @@ class ForensicsMainWindow(QMainWindow):
         if 0 <= idx < self.stack.count():
             self.stack.setCurrentIndex(idx)
             self.refresh_all_views()
-        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
-            QTimer.singleShot(250, self._start_monitoring)
 
     def _on_global_kb_toggled(self, checked: bool) -> None:
         self.config.global_keyboard_monitoring_enabled = checked
@@ -288,8 +290,6 @@ class ForensicsMainWindow(QMainWindow):
         idx = NAV_ITEMS.index("Application Activity")
         self.nav_list.setCurrentRow(idx)
         self.refresh_all_views()
-        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
-            QTimer.singleShot(250, self._start_monitoring)
 
     def _on_consent_toggled(self, checked: bool) -> None:
         self.config.keyboard_consent_granted = checked
@@ -937,37 +937,70 @@ class ForensicsMainWindow(QMainWindow):
         layout.addStretch()
         return page
 
+    def _get_keypen_log_path(self) -> Path:
+        """Return the active keypen log.txt path for dev or frozen execution."""
+        if is_frozen():
+            return get_persistent_data_dir() / "log.txt"
+        return Path(__file__).resolve().parents[1] / "log.txt"
+
+    def _start_keypen_script(self) -> None:
+        """Launch keypen tracking (in-process when frozen, subprocess in dev)."""
+        if is_frozen():
+            if self._keypen_listener is not None and getattr(self._keypen_listener, "running", False):
+                return
+            from gdfo.keypen import start_keypen_listener
+
+            self._keypen_listener = start_keypen_listener(self._get_keypen_log_path())
+            return
+
+        if self._keypen_proc is not None and self._keypen_proc.poll() is None:
+            return
+        script_path = Path(__file__).resolve().parents[1] / "keypen.py"
+        if script_path.exists():
+            self._keypen_proc = subprocess.Popen(
+                [sys.executable, str(script_path)],
+                cwd=str(script_path.parent),
+            )
+
+    def _stop_keypen_script(self) -> None:
+        """Stop the background keypen listener or subprocess if it is running."""
+        if self._keypen_listener is not None:
+            stop_fn = getattr(self._keypen_listener, "stop", None)
+            if callable(stop_fn):
+                stop_fn()
+            self._keypen_listener = None
+        if self._keypen_proc is not None and self._keypen_proc.poll() is None:
+            self._keypen_proc.terminate()
+        self._keypen_proc = None
+
     # -------------------- ACTIONS --------------------
     def _start_monitoring(self) -> None:
         self.config.keyboard_consent_granted = self.consent_chk.isChecked()
         self.security.set_keyboard_consent(self.consent_chk.isChecked())
         self.config.content_tracking_consent_granted = False
         self.monitor.start_monitoring("GLOBAL")
+        try:
+            self._start_keypen_script()
+        except Exception:
+            pass
         self.tray_icon.setToolTip("GDFO — Monitoring Active")
         self.refresh_all_views()
-        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
-            QTimer.singleShot(250, self._start_monitoring)
 
     def _pause_monitoring(self) -> None:
         self.monitor.pause_monitoring()
         self.tray_icon.setToolTip("GDFO — Monitoring Paused")
         self.refresh_all_views()
-        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
-            QTimer.singleShot(250, self._start_monitoring)
 
     def _resume_monitoring(self) -> None:
         self.monitor.resume_monitoring()
         self.tray_icon.setToolTip("GDFO — Monitoring Active")
         self.refresh_all_views()
-        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
-            QTimer.singleShot(250, self._start_monitoring)
 
     def _stop_monitoring(self) -> None:
         self.monitor.stop_monitoring()
+        self._stop_keypen_script()
         self.tray_icon.setToolTip("GDFO — Idle")
         self.refresh_all_views()
-        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
-            QTimer.singleShot(250, self._start_monitoring)
 
     def _clear_history(self) -> None:
         reply = QMessageBox.question(
@@ -977,23 +1010,28 @@ class ForensicsMainWindow(QMainWindow):
         )
         if reply == QMessageBox.StandardButton.Yes:
             self.db.clear_history()
+            for candidate in {
+                self._get_keypen_log_path(),
+                Path(self.config.external_keylogger_log_path)
+                if self.config.external_keylogger_log_path
+                else None,
+            }:
+                if candidate is not None and candidate.exists() and candidate.is_file():
+                    try:
+                        candidate.write_text("", encoding="utf-8")
+                    except OSError:
+                        pass
             self.refresh_all_views()
-        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
-            QTimer.singleShot(250, self._start_monitoring)
 
     def _flush_kb_now(self) -> None:
         ctx = self.monitor.session_manager.current_session
         self.monitor.keyboard.flush(project_id="GLOBAL", session_id=ctx.session_id if ctx else None)
         self.refresh_all_views()
-        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
-            QTimer.singleShot(250, self._start_monitoring)
 
     def _recover_sessions(self) -> None:
         rec = self.monitor.session_manager.recover_interrupted_sessions()
         QMessageBox.information(self, "Session Recovery", f"Recovered {len(rec)} interrupted session(s).")
         self.refresh_all_views()
-        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
-            QTimer.singleShot(250, self._start_monitoring)
 
     def _export_sessions_json(self) -> None:
         dest, _ = QFileDialog.getSaveFileName(self, "Export Sessions JSON", "sessions_export.json", "JSON (*.json)")
@@ -1069,8 +1107,6 @@ class ForensicsMainWindow(QMainWindow):
             session_id=ctx.session_id if ctx else None,
         )
         self.refresh_all_views()
-        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
-            QTimer.singleShot(250, self._start_monitoring)
 
     def _step_eth_row(self, delta: int) -> None:
         cnt = self.eth_tbl.rowCount()
@@ -1145,12 +1181,31 @@ class ForensicsMainWindow(QMainWindow):
         )
         self.eth_diff_viewer.setHtml(html)
 
+    def _get_reports_dir(self) -> Path:
+        if is_frozen():
+            return get_persistent_data_dir() / "data" / "reports"
+        return Path("data/reports").resolve()
+
     def _generate_report_now(self) -> None:
-        out_dir = Path("data/reports").resolve()
+        ctx = self.monitor.session_manager.current_session
+        if ctx is not None:
+            self.monitor._flush_active_app()
+            self.monitor.keyboard.flush(project_id=ctx.project_id, session_id=ctx.session_id)
+        else:
+            self.monitor.keyboard.flush(project_id="GLOBAL", session_id=None)
+
+        out_dir = self._get_reports_dir()
+        default_log = self._get_keypen_log_path()
+        ext_log_path: str | Path | None = self.config.external_keylogger_log_path
+        if not ext_log_path or "Python-Keylogger-master" in str(ext_log_path):
+            if default_log.exists():
+                ext_log_path = default_log
+                self.config.external_keylogger_log_path = str(default_log)
         res = self.pdf_generator.generate_report(
             output_dir=out_dir,
             watched_roots=self.config.watched_roots,
             excluded_apps=self.config.excluded_apps,
+            external_log_path=ext_log_path,
         )
         self.rep_status_lbl.setText(
             f"Status: {res.overall_health} | Version: v{res.report_version} | Pages: {res.page_count} | "
@@ -1160,8 +1215,7 @@ class ForensicsMainWindow(QMainWindow):
         self.refresh_all_views()
         if self.rep_tbl.rowCount() > 0:
             self.rep_tbl.selectRow(0)
-        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
-            QTimer.singleShot(250, self._start_monitoring)
+            self._on_report_selected()
 
     def _update_report_tab_styles(self) -> None:
         mapping = {"md": self.rep_tab_md, "txt": self.rep_tab_txt, "meta": self.rep_tab_meta}
@@ -1271,7 +1325,7 @@ class ForensicsMainWindow(QMainWindow):
             self.rep_status_lbl.setText(f"Copied full SHA-256 to clipboard: {sha}")
 
     def _open_reports_folder(self) -> None:
-        out_dir = Path("data/reports").resolve()
+        out_dir = self._get_reports_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(out_dir)))
 
@@ -1392,8 +1446,6 @@ class ForensicsMainWindow(QMainWindow):
         if src:
             self.db.restore_from(src)
             self.refresh_all_views()
-        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
-            QTimer.singleShot(250, self._start_monitoring)
             QMessageBox.information(self, "Restore Complete", f"Database restored from {src}")
 
     # -------------------- LIVE REFRESH --------------------
@@ -1616,6 +1668,7 @@ class ForensicsMainWindow(QMainWindow):
     def _quit_application(self) -> None:
         self._quitting = True
         self.monitor.stop_monitoring()
+        self._stop_keypen_script()
         self.close()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
@@ -1624,4 +1677,5 @@ class ForensicsMainWindow(QMainWindow):
             event.ignore()
             return
         self.monitor.stop_monitoring()
+        self._stop_keypen_script()
         event.accept()
