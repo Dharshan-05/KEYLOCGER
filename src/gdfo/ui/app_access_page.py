@@ -6,7 +6,7 @@ from pathlib import Path
 import threading
 from typing import Any, Callable
 
-from PySide6.QtCore import QFileInfo, Qt, Signal
+from PySide6.QtCore import QFileInfo, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -135,6 +135,11 @@ class ApplicationAccessManagerPage(QWidget):
         self.on_permissions_changed = on_permissions_changed
         self._icon_provider = QFileIconProvider()
         self._discovering = False
+        self._pending_apps: list[dict[str, Any]] = []
+        self._next_app_index = 0
+        self._card_timer = QTimer(self)
+        self._card_timer.setSingleShot(True)
+        self._card_timer.timeout.connect(self._build_card_batch)
         self._discovery_finished.connect(self._on_discovery_finished)
 
         layout = QVBoxLayout(self)
@@ -249,28 +254,36 @@ class ApplicationAccessManagerPage(QWidget):
         q = self.search_edit.text().strip().lower()
         filt = self.filter_combo.currentText()
 
+        self._card_timer.stop()
+        self._pending_apps.clear()
+        self._next_app_index = 0
         while self.cards_layout.count() > 0:
             item = self.cards_layout.takeAt(0)
             w = item.widget()
             if w is not None:
                 w.deleteLater()
 
-        for app in apps:
-            if q and q not in app["application_name"].lower() and q not in app["executable_name"].lower():
-                continue
-            if filt == "Running" and not app["is_running"]:
-                continue
-            if filt == "Authorized" and app["status"] not in ("AUTHORIZED", "MONITORING"):
-                continue
-            if filt == "Paused" and app["status"] != "PAUSED":
-                continue
-            if filt == "Revoked" and app["status"] != "REVOKED":
-                continue
-            if filt == "Discovered" and app["status"] != "DISCOVERED":
-                continue
-            self.cards_layout.addWidget(self._build_card(app))
+        self._pending_apps = [
+            app
+            for app in apps
+            if (not q or q in app["application_name"].lower() or q in app["executable_name"].lower())
+            and (filt != "Running" or app["is_running"])
+            and (filt != "Authorized" or app["status"] in ("AUTHORIZED", "MONITORING"))
+            and (filt != "Paused" or app["status"] == "PAUSED")
+            and (filt != "Revoked" or app["status"] == "REVOKED")
+            and (filt != "Discovered" or app["status"] == "DISCOVERED")
+        ]
+        self._build_card_batch()
 
-        self.cards_layout.addStretch()
+    def _build_card_batch(self) -> None:
+        batch_end = min(self._next_app_index + 10, len(self._pending_apps))
+        for app in self._pending_apps[self._next_app_index:batch_end]:
+            self.cards_layout.addWidget(self._build_card(app))
+        self._next_app_index = batch_end
+        if self._next_app_index < len(self._pending_apps):
+            self._card_timer.start(1)
+        else:
+            self.cards_layout.addStretch()
 
     def _build_card(self, app: dict[str, Any]) -> QFrame:
         card = QFrame()
@@ -334,15 +347,6 @@ class ApplicationAccessManagerPage(QWidget):
         auth_btn.setObjectName("PrimaryBtn")
         auth_btn.clicked.connect(lambda _=False, aid=app["application_id"]: self._open_auth_dialog(aid))
         actions.addWidget(auth_btn)
-
-        if app["status"] == "PAUSED":
-            res_btn = QPushButton("Resume Monitoring")
-            res_btn.clicked.connect(lambda _=False, aid=app["application_id"]: self._resume_app(aid))
-            actions.addWidget(res_btn)
-        else:
-            pause_btn = QPushButton("Pause Monitoring")
-            pause_btn.clicked.connect(lambda _=False, aid=app["application_id"]: self._pause_app(aid))
-            actions.addWidget(pause_btn)
 
         rev_btn = QPushButton("Revoke Access")
         rev_btn.clicked.connect(lambda _=False, aid=app["application_id"]: self._revoke_app(aid))
@@ -409,14 +413,6 @@ class ApplicationAccessManagerPage(QWidget):
             self.refresh_cards()
             if self.on_permissions_changed:
                 self.on_permissions_changed()
-
-    def _pause_app(self, application_id: str) -> None:
-        self.manager.pause_application(application_id)
-        self.refresh_cards()
-
-    def _resume_app(self, application_id: str) -> None:
-        self.manager.resume_application(application_id)
-        self.refresh_cards()
 
     def _revoke_app(self, application_id: str) -> None:
         self.manager.revoke_application(application_id)

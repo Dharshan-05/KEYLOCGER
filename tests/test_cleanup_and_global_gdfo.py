@@ -117,6 +117,41 @@ def test_06_07_08_09_removed_features_inaccessible_in_ui_and_backend():
         cli_main(["--hook-commit", "."])
 
 
+def test_live_history_activity_pages_and_quit_cleanup(tmp_path, monkeypatch):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication(sys.argv)
+    db = ForensicsDatabase(tmp_path / "live_pages.db")
+    win = ForensicsMainWindow(AppConfig(), db)
+    monkeypatch.setattr(win.monitor.os_adapter, "get_active_window", lambda: None)
+    monkeypatch.setattr(win.monitor.os_adapter, "get_idle_seconds", lambda: 0.0)
+
+    session_id = win.monitor.start_monitoring("GLOBAL")
+    assert db.fetch_one("SELECT session_id FROM sessions WHERE session_id = ?", (session_id,))
+    win.monitor._track_app_switch("demo.exe", "demo window", 123, "", session_id)
+
+    win.stack.setCurrentIndex(2)
+    win._refresh_live_views()
+    assert win.sess_tbl.rowCount() == 1
+    win.stack.setCurrentIndex(4)
+    win._refresh_live_views()
+    assert win.app_tbl.rowCount() == 1
+
+    stop_calls = []
+    stop_monitoring = win.monitor.stop_monitoring
+
+    def count_stop_calls():
+        stop_calls.append(True)
+        return stop_monitoring()
+
+    monkeypatch.setattr(win.monitor, "stop_monitoring", count_stop_calls)
+    win._quit_application()
+
+    assert len(stop_calls) == 1
+    assert db.fetch_one("SELECT state FROM sessions WHERE session_id = ?", (session_id,))["state"] == "STOPPED"
+    db.close()
+    app.processEvents()
+
+
 def test_ui_all_8_pages_open_and_clean_branding(tmp_path):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication(sys.argv)

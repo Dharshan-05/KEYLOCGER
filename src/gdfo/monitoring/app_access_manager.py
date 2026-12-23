@@ -10,7 +10,9 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import logging
 import os
+import sqlite3
 import sys
 import threading
 import uuid
@@ -56,6 +58,7 @@ EXACT_TEXT_SUPPORTED_EXES: frozenset[str] = frozenset(
 )
 
 MAX_EXE_HASH_BYTES = 256 * 1024 * 1024  # 256 MB cap for executable SHA-256
+logger = logging.getLogger(__name__)
 
 
 def compute_executable_identity(exe_path: Path | str) -> str:
@@ -570,14 +573,23 @@ class ApplicationAccessManager:
     ) -> str:
         ev_id = f"APPEVT-{uuid.uuid4().hex[:12].upper()}"
         ts = now_bundle(include_monotonic=False).utc_timestamp
-        self.db.execute(
-            """
-            INSERT INTO application_monitoring_events (
-                event_id, application_id, session_id, event_type, timestamp, metadata_json
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (ev_id, application_id, session_id, event_type, ts, json.dumps(metadata or {})),
-        )
+        try:
+            self.db.execute(
+                """
+                INSERT INTO application_monitoring_events (
+                    event_id, application_id, session_id, event_type, timestamp, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (ev_id, application_id, session_id, event_type, ts, json.dumps(metadata or {})),
+            )
+        except sqlite3.IntegrityError as exc:
+            logger.warning(
+                "Could not record application event %s for %s: %s",
+                event_type,
+                application_id,
+                exc,
+            )
+            return ""
         return ev_id
 
     def _find_app_by_name_or_path(self, app_name: str, exe_path: str = "") -> dict[str, Any] | None:
@@ -659,10 +671,13 @@ class ApplicationAccessManager:
     ) -> str | None:
         """Update last_seen_at / last_monitored_at for an observed foreground app."""
         app = self._find_app_by_name_or_path(app_name, exe_path)
-        if app is None:
+        if app is None or self.db.fetch_one(
+            "SELECT 1 FROM application_registry WHERE application_id = ?",
+            (str(app["application_id"]),),
+        ) is None:
             app = self._upsert_discovered_app(
                 app_name=Path(app_name).stem,
-                exe_name=app_name,
+                exe_name=Path(app_name).name or app_name,
                 exe_path=exe_path,
                 is_running=True,
                 pid=pid,

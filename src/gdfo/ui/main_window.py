@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import sys
 import time
@@ -51,13 +52,15 @@ from gdfo.core.paths import get_persistent_data_dir, get_resource_path, is_froze
 from gdfo.core.security import SecurityPrivacyManager
 from gdfo.db.database import ForensicsDatabase
 from gdfo.monitoring.document_recorder import ProjectDocumentRecorder
-from gdfo.monitoring.keyboard_layout import FN_COMBO_KEYS, FilteredKeyboardAnalytics, format_function_layer_display, query_filtered_keyboard_analytics
+from gdfo.monitoring.keyboard_layout import FN_COMBO_KEYS, FilteredKeyboardAnalytics, format_function_layer_display, key_group_for_id, query_filtered_keyboard_analytics
 from gdfo.monitoring.live_monitor import LiveDevelopmentMonitor
 from gdfo.monitoring.text_recorder import AuthorizedTextRecorder
 from gdfo.reporting.pdf_generator import ConsolidatedPDFGenerator
 from gdfo.ui.app_access_page import ApplicationAccessManagerPage
 from gdfo.ui.keyboard_widget import FullKeyboardWidget
 from gdfo.ui.theme import DARK_CRIMSON_QSS
+
+logger = logging.getLogger(__name__)
 
 NAV_ITEMS = [
     "Overview",
@@ -210,16 +213,6 @@ class ForensicsMainWindow(QMainWindow):
         self.start_btn.clicked.connect(self._start_monitoring)
         top_bar.addWidget(self.start_btn)
 
-        self.pause_btn = QPushButton("Pause")
-        self.pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.pause_btn.clicked.connect(self._pause_monitoring)
-        top_bar.addWidget(self.pause_btn)
-
-        self.resume_btn = QPushButton("Resume")
-        self.resume_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.resume_btn.clicked.connect(self._resume_monitoring)
-        top_bar.addWidget(self.resume_btn)
-
         self.stop_btn = QPushButton("Stop")
         self.stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.stop_btn.clicked.connect(self._stop_monitoring)
@@ -263,10 +256,6 @@ class ForensicsMainWindow(QMainWindow):
         show_act.triggered.connect(self.showNormal)
         start_act = menu.addAction("Start Monitoring")
         start_act.triggered.connect(self._start_monitoring)
-        pause_act = menu.addAction("Pause Monitoring")
-        pause_act.triggered.connect(self._pause_monitoring)
-        resume_act = menu.addAction("Resume Monitoring")
-        resume_act.triggered.connect(self._resume_monitoring)
         stop_act = menu.addAction("Stop Monitoring")
         stop_act.triggered.connect(self._stop_monitoring)
         menu.addSeparator()
@@ -943,6 +932,19 @@ class ForensicsMainWindow(QMainWindow):
             return get_persistent_data_dir() / "log.txt"
         return Path(__file__).resolve().parents[1] / "log.txt"
 
+    @staticmethod
+    def _validate_log_path(p: Path) -> Path:
+        p = p.resolve()
+        if p.is_dir():
+            raise ValueError("Log path is a directory")
+        allowed_roots = [
+            Path.home() / "AppData" / "Local" / "GDFO",
+            Path(__file__).resolve().parents[1],
+        ]
+        if not any(p == r or r in p.parents for r in allowed_roots):
+            raise ValueError(f"Log path outside allowed directories: {p}")
+        return p
+
     def _start_keypen_script(self) -> None:
         """Launch keypen tracking (in-process when frozen, subprocess in dev)."""
         if is_frozen():
@@ -981,18 +983,10 @@ class ForensicsMainWindow(QMainWindow):
         self.monitor.start_monitoring("GLOBAL")
         try:
             self._start_keypen_script()
+        except Exception as e:
+            print(f"[keypen] startup failed: {e}", file=sys.stderr)
         except Exception:
             pass
-        self.tray_icon.setToolTip("GDFO — Monitoring Active")
-        self.refresh_all_views()
-
-    def _pause_monitoring(self) -> None:
-        self.monitor.pause_monitoring()
-        self.tray_icon.setToolTip("GDFO — Monitoring Paused")
-        self.refresh_all_views()
-
-    def _resume_monitoring(self) -> None:
-        self.monitor.resume_monitoring()
         self.tray_icon.setToolTip("GDFO — Monitoring Active")
         self.refresh_all_views()
 
@@ -1196,11 +1190,13 @@ class ForensicsMainWindow(QMainWindow):
 
         out_dir = self._get_reports_dir()
         default_log = self._get_keypen_log_path()
+        if not self.config.external_keylogger_log_path:
+            self.config.external_keylogger_log_path = str(default_log)
+        else:
+            self.config.external_keylogger_log_path = str(
+                self._validate_log_path(Path(self.config.external_keylogger_log_path))
+            )
         ext_log_path: str | Path | None = self.config.external_keylogger_log_path
-        if not ext_log_path or "Python-Keylogger-master" in str(ext_log_path):
-            if default_log.exists():
-                ext_log_path = default_log
-                self.config.external_keylogger_log_path = str(default_log)
         res = self.pdf_generator.generate_report(
             output_dir=out_dir,
             watched_roots=self.config.watched_roots,
@@ -1209,7 +1205,7 @@ class ForensicsMainWindow(QMainWindow):
         )
         self.rep_status_lbl.setText(
             f"Status: {res.overall_health} | Version: v{res.report_version} | Pages: {res.page_count} | "
-            f"SHA-256: {res.pdf_sha256[:16]}... | Files: PDF + MD + TXT"
+            f"SHA-256: {res.pdf_sha256[:16]}... | Files: PDF + MD + TXT | Folder: {res.pdf_path.parent}"
         )
         self.rep_kpi_health.setText(f"{res.overall_health} • SHA-256 Verified")
         self.refresh_all_views()
@@ -1325,7 +1321,9 @@ class ForensicsMainWindow(QMainWindow):
             self.rep_status_lbl.setText(f"Copied full SHA-256 to clipboard: {sha}")
 
     def _open_reports_folder(self) -> None:
-        out_dir = self._get_reports_dir()
+        rec = self._selected_report_record()
+        report_path = rec.get("pdf_path") if rec else None
+        out_dir = Path(str(report_path)).parent if report_path else self._get_reports_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(out_dir)))
 
@@ -1469,8 +1467,6 @@ class ForensicsMainWindow(QMainWindow):
             self.session_status_lbl.setStyleSheet(status_css)
             self.tray_icon.setToolTip(tray_tip)
         self.start_btn.setEnabled(ctx is None)
-        self.pause_btn.setEnabled(ctx is not None and state == "ACTIVE")
-        self.resume_btn.setEnabled(ctx is not None and state == "PAUSED")
         self.stop_btn.setEnabled(ctx is not None)
 
         metrics = self.monitor.keyboard.get_live_metrics()
@@ -1488,6 +1484,10 @@ class ForensicsMainWindow(QMainWindow):
             self.kb_banner.setText(banner_txt)
             self.kb_banner.setStyleSheet(banner_css)
 
+        start_ist = getattr(ctx, "start_ist", "") if ctx else ""
+        self.kb_start_lbl.setText(f"Session Start: {start_ist or '-'}")
+        idle_sec = self.os_adapter.get_idle_seconds() or 0.0
+        self.kb_idle_lbl.setText(f"Idle Duration: {idle_sec:.1f}s")
         self.kb_total_lbl.setText(f"System-Wide Total Keys: {metrics.get('total_keys', 0)}")
         self.kb_speed_lbl.setText(f"Activity Speed: {float(metrics.get('keys_per_minute', 0.0)):.1f} keys/min")
         self.kb_active_lbl.setText(f"Active Typing: {float(metrics.get('active_typing_seconds', 0.0)):.1f}s")
@@ -1504,8 +1504,45 @@ class ForensicsMainWindow(QMainWindow):
             cnt = heatmap.get(k, 0)
             card.setText(f"{k}\n{cnt}")
 
-        if self.monitor.keyboard.is_running and self.kb_scope_combo.currentText() == "Current Session" and self.kb_date_combo.currentText() == "All Dates" and self.kb_app_combo.currentText() == "All Applications":
-            self.full_keyboard.update_counts(heatmap)
+        tab_idx = self.stack.currentIndex()
+        try:
+            if tab_idx == 3:
+                self._apply_kb_filters()
+            elif tab_idx == 0:
+                _, unflushed_keys = self.monitor.keyboard.get_unflushed_heatmap_snapshot()
+                sess_cnt_row = self.db.fetch_one("SELECT COUNT(*) AS c FROM sessions")
+                key_row = self.db.fetch_one("SELECT COALESCE(SUM(total_keys), 0) AS s FROM keyboard_stats")
+                app_cnt_row = self.db.fetch_one("SELECT COUNT(*) AS c FROM application_usage")
+                file_cnt_row = self.db.fetch_one("SELECT COUNT(*) AS c FROM file_changes")
+                events = self.db.fetch_all("SELECT * FROM events ORDER BY utc_timestamp DESC LIMIT 30")
+                self.ov_sessions.setText(f"Sessions: {int(sess_cnt_row['c']) if sess_cnt_row else 0}")
+                self.ov_keys.setText(f"Total Key Presses: {(int(key_row['s']) if key_row else 0) + unflushed_keys}")
+                self.ov_apps.setText(f"App Intervals: {int(app_cnt_row['c']) if app_cnt_row else 0}")
+                self.ov_files.setText(f"File Events: {int(file_cnt_row['c']) if file_cnt_row else 0}")
+                _populate_table(
+                    self.ov_events_tbl,
+                    [[e["ist_timestamp"], e["event_source"], e["event_type"], e["confidence_status"], e["summary"]] for e in events],
+                )
+            elif tab_idx == 1:
+                events = self.db.fetch_all("SELECT * FROM events ORDER BY utc_timestamp DESC LIMIT 50")
+                _populate_table(
+                    self.lm_events_tbl,
+                    [[e["utc_timestamp"], e["ist_timestamp"], e["event_source"], e["event_type"], e["confidence_status"], e["summary"]] for e in events],
+                )
+            elif tab_idx == 2:
+                sessions = self.db.fetch_all("SELECT * FROM sessions ORDER BY start_utc DESC LIMIT 100")
+                _populate_table(
+                    self.sess_tbl,
+                    [[s["session_id"], s["state"], s["start_ist"], s["stop_ist"] or "-", f"{s['active_duration_seconds']:.1f}", f"{s['idle_duration_seconds']:.1f}"] for s in sessions],
+                )
+            elif tab_idx == 4:
+                app_rows = self.db.fetch_all("SELECT * FROM application_usage ORDER BY start_utc DESC LIMIT 100")
+                _populate_table(
+                    self.app_tbl,
+                    [[a["app_name"], str(a.get("pid") or "-"), a["start_utc"], a["end_utc"] or "-", f"{a['duration_seconds']:.1f}", a["confidence_status"]] for a in app_rows],
+                )
+        except Exception:
+            logger.exception("Could not refresh live view for page index %s", tab_idx)
 
         app_counts: dict[str, int] = dict(metrics.get("app_counts") or {})  # type: ignore[arg-type]
         if app_counts:
@@ -1559,6 +1596,26 @@ class ForensicsMainWindow(QMainWindow):
         app_val = None if self.kb_app_combo.currentText() == "All Applications" else self.kb_app_combo.currentText()
 
         fa = query_filtered_keyboard_analytics(self.db, session_id=sid, date_ist=date_val, app_name=app_val)
+        if date_val is None and app_val is None and self.monitor.keyboard.is_running:
+            unflushed_map, _ = self.monitor.keyboard.get_unflushed_heatmap_snapshot()
+            for k_id, cnt in unflushed_map.items():
+                if cnt > 0:
+                    fa.per_key_counts[k_id] = fa.per_key_counts.get(k_id, 0) + cnt
+            fa.group_counts = {
+                "FUNCTION": 0,
+                "MAIN_TYPING": 0,
+                "NAVIGATION": 0,
+                "ARROWS": 0,
+                "NUMPAD": 0,
+                "MODIFIER": 0,
+                "UNKNOWN": 0,
+            }
+            for k_id, cnt in fa.per_key_counts.items():
+                if cnt > 0:
+                    grp = key_group_for_id(k_id)
+                    fa.group_counts[grp] = fa.group_counts.get(grp, 0) + cnt
+            fa.total_keys = sum(fa.per_key_counts.values())
+            fa.distinct_keys = sum(1 for v in fa.per_key_counts.values() if v > 0)
         self._last_kb_analytics = fa
         self.full_keyboard.set_fn_detectable(self.monitor.keyboard.fn_detectable)
         self.full_keyboard.update_counts(fa.per_key_counts)
@@ -1589,12 +1646,16 @@ class ForensicsMainWindow(QMainWindow):
         self._update_key_detail_panel()
 
     def refresh_all_views(self) -> None:
-        sessions = self.db.fetch_all("SELECT * FROM sessions ORDER BY start_utc DESC LIMIT 100")
-        kb_rows = self.db.fetch_all("SELECT * FROM keyboard_stats ORDER BY window_start_utc DESC LIMIT 100")
-        app_rows = self.db.fetch_all("SELECT * FROM application_usage ORDER BY start_utc DESC LIMIT 100")
-        file_rows = self.db.fetch_all("SELECT * FROM file_changes ORDER BY utc_timestamp DESC LIMIT 100")
-        rep_rows = self.db.fetch_all("SELECT * FROM reports ORDER BY generated_at_utc DESC LIMIT 50")
-        events = self.db.fetch_all("SELECT * FROM events ORDER BY utc_timestamp DESC LIMIT 100")
+        try:
+            sessions = self.db.fetch_all("SELECT * FROM sessions ORDER BY start_utc DESC LIMIT 100")
+            kb_rows = self.db.fetch_all("SELECT * FROM keyboard_stats ORDER BY window_start_utc DESC LIMIT 100")
+            app_rows = self.db.fetch_all("SELECT * FROM application_usage ORDER BY start_utc DESC LIMIT 100")
+            file_rows = self.db.fetch_all("SELECT * FROM file_changes ORDER BY utc_timestamp DESC LIMIT 100")
+            rep_rows = self.db.fetch_all("SELECT * FROM reports ORDER BY generated_at_utc DESC LIMIT 50")
+            events = self.db.fetch_all("SELECT * FROM events ORDER BY utc_timestamp DESC LIMIT 100")
+        except Exception:
+            logger.exception("Could not load database rows while refreshing application views")
+            return
 
         total_keys = sum(int(k["total_keys"]) for k in kb_rows)
         self.ov_sessions.setText(f"Sessions: {len(sessions)}")
@@ -1667,8 +1728,6 @@ class ForensicsMainWindow(QMainWindow):
 
     def _quit_application(self) -> None:
         self._quitting = True
-        self.monitor.stop_monitoring()
-        self._stop_keypen_script()
         self.close()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]

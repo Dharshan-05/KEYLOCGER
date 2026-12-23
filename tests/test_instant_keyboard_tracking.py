@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 from gdfo.adapters.base import ActiveWindowInfo, BaseOSAdapter, PlatformCapabilities
 from gdfo.core.config import AppConfig
 from gdfo.core.security import SecurityPrivacyManager
@@ -22,6 +24,61 @@ class _DummyAdapter(BaseOSAdapter):
 
     def get_idle_seconds(self) -> float | None:
         return 0.0
+
+
+def test_poll_loop_keeps_running_after_database_error(tmp_path, monkeypatch, caplog):
+    db = ForensicsDatabase(tmp_path / "poll_error.db")
+    cfg = AppConfig()
+    monitor = LiveDevelopmentMonitor(db, cfg, _DummyAdapter(), SecurityPrivacyManager())
+    monitor.session_manager.start_session(project_id=None)
+    calls = []
+
+    def fail_app_switch(*_args):
+        calls.append("failed")
+        raise sqlite3.IntegrityError("simulated foreign key failure")
+
+    class StopAfterOnePoll:
+        stopped = False
+
+        def is_set(self):
+            return self.stopped
+
+        def wait(self, _seconds):
+            self.stopped = True
+
+    monkeypatch.setattr(monitor, "_track_app_switch", fail_app_switch)
+    monitor._stop_event = StopAfterOnePoll()
+    monitor._poll_loop()
+
+    assert calls == ["failed"]
+    assert "polling iteration failed" in caplog.text.lower()
+    monitor.session_manager.stop_session()
+
+
+def test_keyboard_consumer_continues_after_database_error(tmp_path, monkeypatch, caplog):
+    db = ForensicsDatabase(tmp_path / "consumer_error.db")
+    cfg = AppConfig()
+    monitor = LiveDevelopmentMonitor(db, cfg, _DummyAdapter(), SecurityPrivacyManager())
+    keyboard = monitor.keyboard
+    keyboard._running = True
+    monkeypatch.setattr(keyboard, "_resolve_foreground_context", lambda _ts: ("Code.exe", "", 1, ""))
+    recorded = []
+    attempts = []
+
+    def record(vk, *_args, **_kwargs):
+        if not attempts:
+            attempts.append(vk)
+            raise sqlite3.IntegrityError("simulated foreign key failure")
+        recorded.append(vk)
+
+    monkeypatch.setattr(keyboard, "record_key_event", record)
+    keyboard._raw_queue.put((65, False, True, 1.0))
+    keyboard._raw_queue.put((66, False, True, 2.0))
+    keyboard._raw_queue.put(None)
+    keyboard._consumer_loop()
+
+    assert recorded == [66]
+    assert "consumer event handling error" in caplog.text.lower()
 
 
 def test_instant_keyboard_tracking_lifecycle(tmp_path):
@@ -69,6 +126,8 @@ def test_instant_keyboard_tracking_lifecycle(tmp_path):
     # Stop & persist
     stopped = monitor.stop_monitoring()
     assert stopped == session_id
+    assert monitor.stop_monitoring() is None
+    assert db.fetch_one("SELECT COUNT(*) AS c FROM events WHERE event_type = 'SESSION_STOP'")["c"] == 1
     db.close()
 
     # Reopen DB & verify persistence + PDF report generation

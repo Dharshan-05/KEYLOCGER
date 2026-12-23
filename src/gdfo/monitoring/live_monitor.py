@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 import uuid
@@ -25,6 +26,8 @@ from gdfo.monitoring.file_monitor import LiveFileMonitor
 from gdfo.monitoring.keyboard_analytics import KeyboardAnalyticsCollector
 from gdfo.monitoring.session_manager import SessionManager
 from gdfo.monitoring.text_recorder import AuthorizedTextRecorder
+
+logger = logging.getLogger(__name__)
 
 
 class LiveDevelopmentMonitor:
@@ -78,6 +81,8 @@ class LiveDevelopmentMonitor:
         )
         self._poll_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self._stop_lock = threading.Lock()
+        self._stop_complete = True
         self._last_app_name: str | None = None
         self._last_app_usage_id: str | None = None
         self._last_app_pid: int | None = None
@@ -167,6 +172,7 @@ class LiveDevelopmentMonitor:
                 self.file_monitor.watch_project(scope_id, root_path)
 
         session_id = self.session_manager.start_session(scope_id)
+        self._stop_complete = False
         ts = now_bundle(include_monotonic=False)
         self.db.insert_event(
             event_id=f"EVT-{uuid.uuid4().hex[:12].upper()}",
@@ -255,46 +261,72 @@ class LiveDevelopmentMonitor:
         return ok
 
     def stop_monitoring(self) -> str | None:
-        self._stop_event.set()
-        if self._poll_thread is not None:
-            self._poll_thread.join(timeout=2.0)
-            self._poll_thread = None
+        with self._stop_lock:
+            if self._stop_complete and self.session_manager.current_session is None:
+                return None
+            self._stop_event.set()
+            if self._poll_thread is not None:
+                try:
+                    if self._poll_thread is not threading.current_thread():
+                        self._poll_thread.join(timeout=2.0)
+                except Exception:
+                    logger.exception("Error while joining live-monitor poll thread")
+                finally:
+                    self._poll_thread = None
 
-        self._flush_active_app()
-        ctx = self.session_manager.current_session
-        self.keyboard.stop(
-            project_id=ctx.project_id if ctx else None,
-            session_id=ctx.session_id if ctx else None,
-        )
-        self.file_monitor.stop()
-        stopped_id = self.session_manager.stop_session()
-        if ctx and ctx.project_id:
-            self._notify_activity(ctx.project_id, "SESSION_STOP")
-        return stopped_id
+            try:
+                self._flush_active_app()
+            except Exception:
+                logger.exception("Could not flush the active application interval")
+            ctx = self.session_manager.current_session
+            try:
+                self.keyboard.stop(
+                    project_id=ctx.project_id if ctx else None,
+                    session_id=ctx.session_id if ctx else None,
+                )
+            except Exception:
+                logger.exception("Could not stop keyboard monitoring cleanly")
+            try:
+                self.file_monitor.stop()
+            except Exception:
+                logger.exception("Could not stop file monitoring cleanly")
+            try:
+                stopped_id = self.session_manager.stop_session()
+            except Exception:
+                logger.exception("Could not stop the active session cleanly")
+                stopped_id = None
+            finally:
+                self._stop_complete = True
+            if ctx and ctx.project_id:
+                self._notify_activity(ctx.project_id, "SESSION_STOP")
+            return stopped_id
 
     def _poll_loop(self) -> None:
         while not self._stop_event.is_set():
-            ctx = self.session_manager.current_session
-            if ctx is not None and ctx.state.value == "ACTIVE":
-                win = self.os_adapter.get_active_window()
-                if win is not None:
-                    self._track_app_switch(
-                        win.process_name,
-                        win.window_title_redacted,
-                        win.pid,
-                        win.exe_path,
-                        ctx.session_id,
-                    )
-                idle_sec = self.os_adapter.get_idle_seconds()
-                if idle_sec is not None and idle_sec >= self.config.idle_threshold_seconds:
-                    self.session_manager.record_idle_interval(idle_sec)
-                if (
-                    self.keyboard.is_running
-                    and not self.keyboard.is_paused
-                    and time.monotonic() - self._last_kb_flush_mono >= min(5, self.config.keyboard_aggregate_interval_seconds)
-                ):
-                    self.keyboard.flush(project_id=ctx.project_id, session_id=ctx.session_id)
-                    self._last_kb_flush_mono = time.monotonic()
+            try:
+                ctx = self.session_manager.current_session
+                if ctx is not None and ctx.state.value == "ACTIVE":
+                    win = self.os_adapter.get_active_window()
+                    if win is not None:
+                        self._track_app_switch(
+                            win.process_name,
+                            win.window_title_redacted,
+                            win.pid,
+                            win.exe_path,
+                            ctx.session_id,
+                        )
+                    idle_sec = self.os_adapter.get_idle_seconds()
+                    if idle_sec is not None and idle_sec >= self.config.idle_threshold_seconds:
+                        self.session_manager.record_idle_interval(idle_sec)
+                    if (
+                        self.keyboard.is_running
+                        and not self.keyboard.is_paused
+                        and time.monotonic() - self._last_kb_flush_mono >= min(5, self.config.keyboard_aggregate_interval_seconds)
+                    ):
+                        self.keyboard.flush(project_id=ctx.project_id, session_id=ctx.session_id)
+                        self._last_kb_flush_mono = time.monotonic()
+            except Exception:
+                logger.exception("Live-monitor polling iteration failed; monitoring will continue")
             self._stop_event.wait(1.0)
 
     def _track_app_switch(

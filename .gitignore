@@ -9,3 +9,12 @@ dist/
 *.bak
 data/
 logs/
+log.txt
+**/log.txt
+
+# Build artifacts
+dist/
+build/
+Output/
+*.zip
+*.spec.bak

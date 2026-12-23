@@ -411,6 +411,16 @@ class KeyboardAnalyticsCollector:
                 combined.update(b.heatmap_counts)
             return dict(combined)
 
+    def get_unflushed_heatmap_snapshot(self) -> tuple[dict[str, int], int]:
+        """Return unflushed in-memory heatmap counts and total key count."""
+        with self._lock:
+            combined: Counter[str] = Counter()
+            total = 0
+            for b in self._buckets.values():
+                combined.update(b.heatmap_counts)
+                total += b.total_keys
+            return dict(combined), total
+
     def get_live_metrics(self) -> dict[str, object]:
         """Return real-time system-wide keyboard analytics metrics for the live dashboard."""
         with self._lock:
@@ -640,24 +650,28 @@ class KeyboardAnalyticsCollector:
             item = self._raw_queue.get()
             if item is None:
                 break
-            vk, is_ext, is_down, now_m = item
-            if not self._running or self._paused:
-                continue
-            if not self._callback_seen:
-                self._callback_seen = True
-                self._collector_health = "HEALTHY (RECEIVING_EVENTS)"
-                self._logger.info("First WH_KEYBOARD_LL callback event received by consumer worker.")
-            app_n, exe_p, pid_v, title_v = self._resolve_foreground_context(now_m)
-            self.record_key_event(
-                vk,
-                is_down,
-                app_n,
-                window_title=title_v,
-                exe_path=exe_p,
-                pid=pid_v,
-                monotonic_now=now_m,
-                is_extended=is_ext,
-            )
+            try:
+                vk, is_ext, is_down, now_m = item
+                if not self._running or self._paused:
+                    continue
+                if not self._callback_seen:
+                    self._callback_seen = True
+                    self._collector_health = "HEALTHY (RECEIVING_EVENTS)"
+                    self._logger.info("First WH_KEYBOARD_LL callback event received by consumer worker.")
+                app_n, exe_p, pid_v, title_v = self._resolve_foreground_context(now_m)
+                self.record_key_event(
+                    vk,
+                    is_down,
+                    app_n,
+                    window_title=title_v,
+                    exe_path=exe_p,
+                    pid=pid_v,
+                    monotonic_now=now_m,
+                    is_extended=is_ext,
+                )
+            except Exception as exc:
+                self._last_error = f"Keyboard consumer event handling error: {exc}"
+                self._logger.exception("%s", self._last_error)
 
     def handle_pynput_key_event(
         self,

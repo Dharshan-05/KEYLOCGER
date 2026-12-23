@@ -32,6 +32,35 @@ def test_v11_migration_and_tables_exist(tmp_path: Path) -> None:
         assert row is not None, f"Missing table {tbl}"
 
 
+def test_touch_activity_recreates_application_row_if_it_disappears(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = ForensicsDatabase(tmp_path / "missing_app.db")
+    mgr = ApplicationAccessManager(db, SecurityPrivacyManager())
+    exe_path = tmp_path / "editor.exe"
+    exe_path.write_bytes(b"MZ-editor")
+    app = mgr.register_manual_executable(exe_path)
+    mgr.set_permissions(app["application_id"], {PERMISSION_ACTIVITY: True})
+
+    db.execute("DELETE FROM application_registry WHERE application_id = ?", (app["application_id"],))
+    # Simulate the app disappearing after lookup but before its activity event is written.
+    monkeypatch.setattr(mgr, "_find_app_by_name_or_path", lambda *_args: app)
+
+    mgr.touch_application_activity("editor.exe", str(exe_path), pid=42)
+
+    recreated = db.fetch_one(
+        "SELECT application_id FROM application_registry WHERE executable_path = ?",
+        (str(exe_path.resolve()),),
+    )
+    assert recreated is not None
+
+
+def test_record_app_event_logs_and_ignores_missing_application_fk(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    db = ForensicsDatabase(tmp_path / "missing_app_event.db")
+    mgr = ApplicationAccessManager(db, SecurityPrivacyManager())
+
+    assert mgr.record_app_event("missing-app", "APP_ACTIVITY_OBSERVED") == ""
+    assert "application event" in caplog.text.lower()
+
+
 def test_manual_registration_identity_and_duplicate_prevention(tmp_path: Path) -> None:
     db = ForensicsDatabase(tmp_path / "reg.db")
     mgr = ApplicationAccessManager(db, SecurityPrivacyManager())
@@ -133,6 +162,26 @@ def test_ui_app_access_page_and_dialog(tmp_path: Path) -> None:
 
     dlg = ApplicationAuthorizationDialog(code_app, mgr)
     assert dlg.chk_exact.isEnabled() is True
+
+
+def test_app_access_cards_are_created_in_ui_batches(tmp_path: Path) -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    _ = QApplication.instance() or QApplication(sys.argv)
+    db = ForensicsDatabase(tmp_path / "batched_cards.db")
+    mgr = ApplicationAccessManager(db, SecurityPrivacyManager())
+    for i in range(25):
+        exe = tmp_path / f"app_{i}.exe"
+        exe.write_bytes(b"MZ")
+        mgr.register_manual_executable(exe)
+
+    page = ApplicationAccessManagerPage(mgr)
+    page.refresh_cards()
+    visible_cards = sum(
+        1 for i in range(page.cards_layout.count())
+        if page.cards_layout.itemAt(i).widget() is not None
+    )
+    assert visible_cards <= 10
+    assert page._card_timer.isActive()
 
 
 def test_reports_include_app_discovery_and_authorization_history(tmp_path: Path) -> None:

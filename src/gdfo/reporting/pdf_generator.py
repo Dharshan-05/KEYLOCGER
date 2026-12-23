@@ -332,8 +332,20 @@ class ConsolidatedPDFGenerator:
     ) -> GeneratedReportResult:
         """Build the consolidated 14-section PDF/Markdown/TXT/JSON report atomically."""
         ts = now_bundle(include_monotonic=False)
-        report_dir = Path(output_dir or "data/reports").resolve()
-        report_dir.mkdir(parents=True, exist_ok=True)
+        base_report_dir = Path(output_dir or "data/reports").resolve()
+        base_report_dir.mkdir(parents=True, exist_ok=True)
+        generated_at = datetime.now()
+        run_timestamp = generated_at.strftime("%Y-%m-%d_%H-%M-%S")
+        run_suffix = 0
+        while True:
+            run_name = run_timestamp if run_suffix == 0 else f"{run_timestamp}_{run_suffix}"
+            report_dir = base_report_dir / run_name
+            try:
+                report_dir.mkdir()
+                break
+            except FileExistsError:
+                run_suffix += 1
+
         history_dir = report_dir / "history"
         history_dir.mkdir(parents=True, exist_ok=True)
 
@@ -342,7 +354,7 @@ class ConsolidatedPDFGenerator:
         prev_cnt_row = self.db.fetch_one("SELECT COUNT(*) AS cnt FROM reports")
         effective_version = report_version or ((int(prev_cnt_row["cnt"]) if prev_cnt_row else 0) + 1)
 
-        file_tag = f"v{effective_version}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        file_tag = f"v{effective_version}_{generated_at.strftime('%Y%m%d_%H%M%S')}"
         if (report_dir / f"Forensic_Report_{file_tag}.pdf").exists():
             file_tag = f"{file_tag}_{uuid.uuid4().hex[:6]}"
 

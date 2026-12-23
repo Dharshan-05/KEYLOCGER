@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 import uuid
 from dataclasses import dataclass
@@ -9,6 +10,8 @@ from dataclasses import dataclass
 from gdfo.core.models import ConfidenceStatus, SessionState
 from gdfo.core.time_utils import now_bundle
 from gdfo.db.database import ForensicsDatabase
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -22,6 +25,7 @@ class ActiveSessionContext:
     active_seconds: float = 0.0
     paused_seconds: float = 0.0
     idle_seconds: float = 0.0
+    start_ist: str = ""
 
 
 class SessionManager:
@@ -98,25 +102,31 @@ class SessionManager:
                 int(is_demo),
             ),
         )
-        self.db.insert_event(
-            event_id=f"EVT-{uuid.uuid4().hex[:12].upper()}",
-            project_id=project_id,
-            session_id=session_id,
-            utc_timestamp=ts.utc_timestamp,
-            local_timestamp=ts.local_timestamp,
-            ist_timestamp=ts.ist_timestamp,
-            event_source="SessionManager",
-            event_type="SESSION_START",
-            confidence_status=ConfidenceStatus.VERIFIED.value,
-            summary=f"Started development session {session_id}.",
-            payload={"project_id": project_id},
-            is_demo=is_demo,
-        )
+        if self.db.fetch_one("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)) is None:
+            raise RuntimeError(f"Session {session_id} was not persisted before its start event.")
+        try:
+            self.db.insert_event(
+                event_id=f"EVT-{uuid.uuid4().hex[:12].upper()}",
+                project_id=project_id,
+                session_id=session_id,
+                utc_timestamp=ts.utc_timestamp,
+                local_timestamp=ts.local_timestamp,
+                ist_timestamp=ts.ist_timestamp,
+                event_source="SessionManager",
+                event_type="SESSION_START",
+                confidence_status=ConfidenceStatus.VERIFIED.value,
+                summary=f"Started development session {session_id}.",
+                payload={"project_id": project_id},
+                is_demo=is_demo,
+            )
+        except Exception:
+            logger.exception("Could not record SESSION_START event for persisted session %s", session_id)
         self._active = ActiveSessionContext(
             session_id=session_id,
             project_id=project_id,
             state=SessionState.ACTIVE,
             last_transition_monotonic_ns=mono,
+            start_ist=ts.ist_timestamp,
         )
         return session_id
 
@@ -222,49 +232,60 @@ class SessionManager:
         sid = self._active.session_id
         pid = self._active.project_id
 
-        self.db.execute(
-            """
-            UPDATE sessions
-            SET state = 'STOPPED',
-                stop_utc = ?,
-                stop_local = ?,
-                stop_ist = ?,
-                stop_monotonic_ns = ?,
-                active_duration_seconds = ?,
-                paused_duration_seconds = ?,
-                idle_duration_seconds = ?
-            WHERE session_id = ?
-            """,
-            (
-                ts.utc_timestamp,
-                ts.local_timestamp,
-                ts.ist_timestamp,
-                mono,
-                self._active.active_seconds,
-                self._active.paused_seconds,
-                self._active.idle_seconds,
-                sid,
-            ),
-        )
-        self.db.insert_event(
-            event_id=f"EVT-{uuid.uuid4().hex[:12].upper()}",
-            project_id=pid,
-            session_id=sid,
-            utc_timestamp=ts.utc_timestamp,
-            local_timestamp=ts.local_timestamp,
-            ist_timestamp=ts.ist_timestamp,
-            event_source="SessionManager",
-            event_type="SESSION_STOP",
-            confidence_status=ConfidenceStatus.VERIFIED.value,
-            summary=(
-                f"Stopped session {sid} (active={self._active.active_seconds:.1f}s, "
-                f"paused={self._active.paused_seconds:.1f}s)."
-            ),
-            payload={
-                "active_seconds": self._active.active_seconds,
-                "paused_seconds": self._active.paused_seconds,
-                "idle_seconds": self._active.idle_seconds,
-            },
-        )
-        self._active = None
+        try:
+            session_row = self.db.fetch_one(
+                "SELECT session_id FROM sessions WHERE session_id = ?",
+                (sid,),
+            )
+            if session_row is None:
+                logger.warning("Skipping SESSION_STOP event because session row %s no longer exists", sid)
+            else:
+                self.db.execute(
+                    """
+                    UPDATE sessions
+                    SET state = 'STOPPED',
+                        stop_utc = ?,
+                        stop_local = ?,
+                        stop_ist = ?,
+                        stop_monotonic_ns = ?,
+                        active_duration_seconds = ?,
+                        paused_duration_seconds = ?,
+                        idle_duration_seconds = ?
+                    WHERE session_id = ?
+                    """,
+                    (
+                        ts.utc_timestamp,
+                        ts.local_timestamp,
+                        ts.ist_timestamp,
+                        mono,
+                        self._active.active_seconds,
+                        self._active.paused_seconds,
+                        self._active.idle_seconds,
+                        sid,
+                    ),
+                )
+                self.db.insert_event(
+                    event_id=f"EVT-{uuid.uuid4().hex[:12].upper()}",
+                    project_id=pid,
+                    session_id=sid,
+                    utc_timestamp=ts.utc_timestamp,
+                    local_timestamp=ts.local_timestamp,
+                    ist_timestamp=ts.ist_timestamp,
+                    event_source="SessionManager",
+                    event_type="SESSION_STOP",
+                    confidence_status=ConfidenceStatus.VERIFIED.value,
+                    summary=(
+                        f"Stopped session {sid} (active={self._active.active_seconds:.1f}s, "
+                        f"paused={self._active.paused_seconds:.1f}s)."
+                    ),
+                    payload={
+                        "active_seconds": self._active.active_seconds,
+                        "paused_seconds": self._active.paused_seconds,
+                        "idle_seconds": self._active.idle_seconds,
+                    },
+                )
+        except Exception:
+            logger.exception("Could not persist stop state for session %s", sid)
+        finally:
+            self._active = None
         return sid

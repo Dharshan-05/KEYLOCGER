@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from gdfo.adapters.base import ActiveWindowInfo, BaseOSAdapter, PlatformCapabilities
 from gdfo.core.security import SecurityPrivacyManager
 from gdfo.db.database import ForensicsDatabase
@@ -37,8 +39,16 @@ def test_consolidated_pdf_contains_all_14_sections(tmp_path):
     kb.stop(project_id="GLOBAL")
 
     gen = ConsolidatedPDFGenerator(db)
-    result = gen.generate_report(output_dir=tmp_path / "reports")
+    output_dir = tmp_path / "reports"
+    result = gen.generate_report(output_dir=output_dir)
 
+    run_dir = result.pdf_path.parent
+    assert run_dir.parent == output_dir.resolve()
+    datetime.strptime(run_dir.name, "%Y-%m-%d_%H-%M-%S")
+    assert result.markdown_path is not None and result.markdown_path.parent == run_dir
+    assert result.txt_path is not None and result.txt_path.parent == run_dir
+    assert result.json_path is not None and result.json_path.parent == run_dir
+    assert result.json_path.exists()
     assert result.pdf_path.exists()
     assert result.pdf_path.name.startswith("Forensic_Report_v1_")
     assert result.pdf_path.suffix == ".pdf"
@@ -58,6 +68,25 @@ def test_consolidated_pdf_contains_all_14_sections(tmp_path):
     assert "Terminal Command History" not in md_text
     assert "AI-Assisted Development" not in md_text
     assert "Git Repository Analysis" not in md_text
+    db.close()
+
+
+def test_report_run_directory_uses_suffix_when_timestamp_exists(tmp_path, monkeypatch):
+    class _FixedDateTime:
+        @classmethod
+        def now(cls):
+            return datetime(2026, 12, 23, 21, 45, 30)
+
+    monkeypatch.setattr("gdfo.reporting.pdf_generator.datetime", _FixedDateTime)
+    output_dir = tmp_path / "reports"
+    run_timestamp = "2026-12-23_21-45-30"
+    (output_dir / run_timestamp).mkdir(parents=True)
+
+    db = ForensicsDatabase(tmp_path / "collision.db")
+    result = ConsolidatedPDFGenerator(db).generate_report(output_dir=output_dir)
+
+    assert result.pdf_path.parent.name == f"{run_timestamp}_1"
+    assert result.pdf_path.parent.parent == output_dir.resolve()
     db.close()
 
 
@@ -101,7 +130,8 @@ def test_external_keylogger_log_linked_in_report(tmp_path):
     missing_json = json.loads(missing_res.json_path.read_text(encoding="utf-8"))
     assert missing_json["external_keylogger_log"]["status"] == "NOT_FOUND"
 
-    # Default config points to D:\KEYLOCGER\src\gdfo\log.txt
+           # Default config no longer hardcodes a developer path; it is null
+        # and the app derives the log path at runtime.
     cfg = AppConfig.load("config/default_config.json")
-    assert cfg.external_keylogger_log_path == r"D:\KEYLOCGER\src\gdfo\log.txt"
+    assert cfg.external_keylogger_log_path is None
     db.close()

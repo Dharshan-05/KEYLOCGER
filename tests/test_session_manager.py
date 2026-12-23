@@ -9,6 +9,21 @@ from gdfo.db.database import ForensicsDatabase
 from gdfo.monitoring.session_manager import SessionManager
 
 
+def test_stop_session_survives_session_row_removed_from_database(tmp_path, caplog):
+    db = ForensicsDatabase(tmp_path / "missing_session.db")
+    mgr = SessionManager(db)
+    sid = mgr.start_session(project_id=None)
+    db.execute("DELETE FROM sessions WHERE session_id = ?", (sid,))
+
+    assert mgr.stop_session() == sid
+    assert mgr.current_session is None
+    assert db.fetch_one(
+        "SELECT event_id FROM events WHERE session_id = ? AND event_type = 'SESSION_STOP'",
+        (sid,),
+    ) is None
+    assert "session row" in caplog.text.lower()
+
+
 def test_session_lifecycle_and_crash_recovery(tmp_path):
     db = ForensicsDatabase(tmp_path / "sess.db")
     mgr = SessionManager(db)
