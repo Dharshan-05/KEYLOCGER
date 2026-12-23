@@ -175,7 +175,7 @@ class ForensicsMainWindow(QMainWindow):
         self.nav_list.currentRowChanged.connect(self._on_nav_changed)
         sidebar_layout.addWidget(self.nav_list)
 
-        sidebar_footer = QLabel("v0.3.1  •  Consent-Based Mode")
+        sidebar_footer = QLabel("BLACKVERSE • v0.3.1")
         sidebar_footer.setStyleSheet("padding: 10px 14px; font-size: 11px; color: #64748B; border-top: 1px solid #232834;")
         sidebar_layout.addWidget(sidebar_footer)
         root_layout.addWidget(sidebar_frame)
