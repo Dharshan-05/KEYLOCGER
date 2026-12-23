@@ -21,6 +21,14 @@ _PYNPUT_KEY_NAMES = (
 )
 _SPECIAL_KEY_RE = re.compile(rf"Key\.(?:{_PYNPUT_KEY_NAMES}|[a-z0-9_]+?(?=Key\.|[^a-z0-9_]|$))")
 
+# Bracket tokens written by the updated keypen.py
+_CNTRL_TOKEN_RE = re.compile(r"\[cntrl\+([CVX])\]", re.IGNORECASE)
+_FN_TOKEN_RE = re.compile(r"\[fn\+(F(?:1[0-2]|[1-9]))\]", re.IGNORECASE)
+_MARKER_TOKEN_RE = re.compile(
+    r"\[(BACKSPACE|ENTER|SHIFT|ALT|CTRL|SPACE|TAB|ESC|UP|DOWN|LEFT|RIGHT)\]",
+    re.IGNORECASE,
+)
+
 
 @dataclass(slots=True)
 class ExternalKeyloggerLogSummary:
@@ -84,13 +92,28 @@ def load_external_keylogger_log(
         )
 
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
-    modified_utc = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    modified_utc = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
     text = raw_bytes.decode("utf-8", errors="replace")
 
     findings = SecurityPrivacyManager().scan_text_for_secrets(text, str(path))
     status = "REDACTED_SECRETS" if findings else "AVAILABLE"
 
     special_counts = dict(Counter(_SPECIAL_KEY_RE.findall(text)).most_common())
+
+    for m in _CNTRL_TOKEN_RE.findall(text):
+        k = f"cntrl+{m.upper()}"
+        special_counts[k] = special_counts.get(k, 0) + 1
+
+    for m in _FN_TOKEN_RE.findall(text):
+        k = f"fn+{m.upper()}"
+        special_counts[k] = special_counts.get(k, 0) + 1
+
+    for m in _MARKER_TOKEN_RE.findall(text):
+        k = m.upper()
+        special_counts[k] = special_counts.get(k, 0) + 1
+
     raw_lines = [ln.rstrip("\r\n") for ln in text.splitlines() if ln.strip()]
 
     if findings:
