@@ -1182,6 +1182,7 @@ class ForensicsMainWindow(QMainWindow):
 
     def _on_kb_layout_changed(self, idx: int) -> None:
         self.full_keyboard.set_iso_105(idx == 1)
+        self._apply_kb_filters()
 
     def _on_keyboard_key_selected(self, key_id: str) -> None:
         self._selected_kb_key = key_id

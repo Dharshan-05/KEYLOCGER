@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QRect, Qt, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -47,9 +48,13 @@ class FullKeyboardWidget(QWidget):
         self._fn_detectable = False
         self._selected_key_id: str | None = None
         self._buttons: dict[str, QPushButton] = {}
+        self._key_rects: dict[str, QRect] = {}
         self._specs: list[KeySpec] = []
         self._counts: dict[str, int] = {}
         self._unit_px: int = self.UNIT_PX
+
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.setMinimumHeight(260)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -85,10 +90,13 @@ class FullKeyboardWidget(QWidget):
         self._rebuild_keys()
 
     def set_iso_105(self, iso_105: bool) -> None:
-        if self._iso_105 != iso_105:
-            self._iso_105 = iso_105
+        enabled = bool(iso_105)
+        if self._iso_105 != enabled or not self._key_rects or not self._buttons:
+            self._iso_105 = enabled
             self._rebuild_keys()
-            self.update_counts(self._counts)
+            self.updateGeometry()
+            self.canvas.update()
+            self.update()
 
     def set_show_percentage(self, show_pct: bool) -> None:
         if self._show_percentage != show_pct:
@@ -108,35 +116,53 @@ class FullKeyboardWidget(QWidget):
             return
         computed = int(usable / 23.0)
         clamped = max(self.MIN_UNIT_PX, min(self.MAX_UNIT_PX, computed))
-        if abs(clamped - self._unit_px) >= 2:
+        if abs(clamped - self._unit_px) >= 2 or not self._key_rects or not self._buttons:
             self._unit_px = clamped
             self._rebuild_keys()
+            self.update()
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        if self.width() <= 0 or self.height() <= 0:
+            return
+        if not self._key_rects or not self._buttons:
+            self._rebuild_keys()
+        super().paintEvent(event)
 
     def _rebuild_keys(self) -> None:
         for btn in self._buttons.values():
+            btn.hide()
             btn.deleteLater()
         self._buttons.clear()
+        self._key_rects.clear()
         self._specs = build_windows_keyboard_layout(iso_105=self._iso_105)
 
-        u = self._unit_px
+        u = max(self.MIN_UNIT_PX, min(self.MAX_UNIT_PX, self._unit_px))
+        self._unit_px = u
         pad = self.PAD_PX
         total_w = int(23.0 * u + pad * 2)
         total_h = int(6.35 * u + pad * 2)
         self.canvas.setFixedSize(total_w, total_h)
-        self.scroll.setMinimumHeight(total_h + 18)
+        self.scroll.setMinimumHeight(max(220, total_h + 18))
 
         for spec in self._specs:
-            btn = QPushButton(f"{spec.label}\n0", self.canvas)
             bx = int(pad + spec.x * u)
             by = int(pad + spec.y * u)
-            bw = int(spec.w * u - 3)
-            bh = int(spec.h * u - 3)
-            btn.setGeometry(bx, by, bw, bh)
+            bw = max(1, int(spec.w * u - 3))
+            bh = max(1, int(spec.h * u - 3))
+            rect = QRect(bx, by, bw, bh)
+            self._key_rects[spec.key_id] = rect
+
+            btn = QPushButton(f"{spec.label}\n0", self.canvas)
+            btn.setGeometry(rect)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _checked=False, kid=spec.key_id: self._on_key_clicked(kid))
+            btn.show()  # dynamically recreated child widgets stay hidden unless shown explicitly
             self._buttons[spec.key_id] = btn
 
         self.update_counts(self._counts)
+        self.canvas.update()
+        self.updateGeometry()
+        self.update()
 
     def _on_key_clicked(self, key_id: str) -> None:
         self._selected_key_id = key_id

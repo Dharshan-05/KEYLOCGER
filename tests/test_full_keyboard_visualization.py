@@ -180,3 +180,52 @@ def test_04_small_screen_keyboard_widget_and_click_selection():
     assert "ISO_BS" in w._buttons
     w.close()
     app.processEvents()
+
+
+def test_05_ansi_iso_ansi_switch_renders_visible_keys():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication(sys.argv)
+    w = FullKeyboardWidget()
+    w.resize(1100, 380)
+    w.show()
+    w.update_counts({"A": 12, "ENTER": 7, "NUMPAD_ENTER": 4, "F1": 3})
+    app.processEvents()
+
+    def _assert_rendered(expected_count: int, require_iso: bool):
+        assert len(w._buttons) == expected_count
+        assert len(w._key_rects) == expected_count
+        assert w.minimumHeight() >= 260
+        assert w.height() > 0
+        assert all(not r.isEmpty() and r.width() > 0 and r.height() > 0 for r in w._key_rects.values())
+        assert all(btn.isVisible() for btn in w._buttons.values())
+        if require_iso:
+            assert "ISO_BS" in w._key_rects
+            assert w._buttons["ISO_BS"].isVisible()
+        else:
+            assert "ISO_BS" not in w._key_rects
+        assert "12" in w._buttons["A"].text()
+        assert "7" in w._buttons["ENTER"].text()
+        img = w.grab().toImage()
+        assert not img.isNull()
+        assert img.width() > 0 and img.height() > 0
+        # Ensure canvas is not a single uniform blank color
+        sample_colors = {
+            img.pixel(x, y)
+            for x in range(0, img.width(), max(1, img.width() // 25))
+            for y in range(0, img.height(), max(1, img.height() // 15))
+        }
+        assert len(sample_colors) >= 2
+        return img
+
+    try:
+        # 104-ANSI -> 105-ISO -> 104-ANSI
+        _assert_rendered(105, require_iso=False)
+        w.set_iso_105(True)
+        app.processEvents()
+        _assert_rendered(106, require_iso=True)
+        w.set_iso_105(False)
+        app.processEvents()
+        _assert_rendered(105, require_iso=False)
+    finally:
+        w.close()
+        app.processEvents()
