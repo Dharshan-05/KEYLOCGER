@@ -33,7 +33,7 @@ class AppConfig:
     idle_threshold_seconds: int = 300
     retention_days: int = 365
     keyboard_enabled: bool = False
-    keyboard_consent_granted: bool = False
+    keyboard_consent_granted: bool = True
     global_keyboard_monitoring_enabled: bool = True
     auto_start_monitoring_on_launch: bool = False
     auto_authorize_selected_apps: bool = True
@@ -87,36 +87,46 @@ class AppConfig:
     def resolve_user_config_path() -> Path:
         if is_frozen():
             return get_persistent_data_dir() / "config" / "user_config.json"
-        return Path("config/default_config.json")
+        return get_persistent_data_dir() / "data" / "user_config.json"
+
+    @staticmethod
+    def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+        merged = dict(base)
+        for key, value in override.items():
+            if isinstance(value, dict) and isinstance(merged.get(key), dict):
+                merged[key] = AppConfig._deep_merge(merged[key], value)
+            else:
+                merged[key] = value
+        return merged
 
     @classmethod
     def load(cls, path: Path | str | None = None) -> AppConfig:
-        """Load configuration from JSON file, falling back to bundled defaults."""
+        """Load configuration from JSON file, overlaying user config onto bundled defaults."""
         data_root = get_persistent_data_dir()
+        raw: dict[str, Any] = {}
         if path is None:
+            bundled = get_resource_path("config/default_config.json")
+            if bundled.exists():
+                raw = json.loads(bundled.read_text(encoding="utf-8"))
             user_cfg = cls.resolve_user_config_path()
             if user_cfg.exists():
-                path = user_cfg
-            else:
-                bundled = get_resource_path("config/default_config.json")
-                if bundled.exists():
-                    path = bundled
-                else:
-                    cfg = cls()
-                    if is_frozen():
-                        cfg.database_path = str(data_root / "data" / "forensics.db")
-                        cfg.log_dir = str(data_root / "logs")
-                    return cfg
-
-        cfg_path = Path(path)
-        if not cfg_path.exists():
-            cfg = cls()
-            if is_frozen():
-                cfg.database_path = str(data_root / "data" / "forensics.db")
-                cfg.log_dir = str(data_root / "logs")
-            return cfg
-
-        raw: dict[str, Any] = json.loads(cfg_path.read_text(encoding="utf-8"))
+                user_raw: dict[str, Any] = json.loads(user_cfg.read_text(encoding="utf-8"))
+                raw = cls._deep_merge(raw, user_raw)
+            if not raw:
+                cfg = cls()
+                if is_frozen():
+                    cfg.database_path = str(data_root / "data" / "forensics.db")
+                    cfg.log_dir = str(data_root / "logs")
+                return cfg
+        else:
+            cfg_path = Path(path)
+            if not cfg_path.exists():
+                cfg = cls()
+                if is_frozen():
+                    cfg.database_path = str(data_root / "data" / "forensics.db")
+                    cfg.log_dir = str(data_root / "logs")
+                return cfg
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
         kb = raw.get("keyboard_analytics", {})
         ct = raw.get("content_tracking", {})
         rep = raw.get("reporting", {})
@@ -140,7 +150,7 @@ class AppConfig:
             idle_threshold_seconds=int(raw.get("idle_threshold_seconds", 300)),
             retention_days=int(raw.get("retention_days", 365)),
             keyboard_enabled=bool(kb.get("enabled", False)),
-            keyboard_consent_granted=bool(kb.get("consent_granted", False)),
+            keyboard_consent_granted=bool(kb.get("consent_granted", True)),
             global_keyboard_monitoring_enabled=bool(kb.get("global_monitoring_enabled", True)),
             auto_start_monitoring_on_launch=bool(kb.get("auto_start_on_launch", False)),
             auto_authorize_selected_apps=bool(raw.get("auto_authorize_selected_apps", True)),

@@ -23,11 +23,25 @@ def _set_windows_app_id() -> None:
             pass
 
 
+def _configure_hidpi() -> None:
+    """Enable fractional HiDPI scaling before creating QApplication."""
+    try:
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QGuiApplication
+
+        QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
+    except Exception:
+        pass
+
+
 def _show_startup_error_dialog(message: str) -> None:
     """Display a user-friendly startup error dialog even if initialization failed early."""
     try:
         from PySide6.QtWidgets import QApplication, QMessageBox
 
+        _configure_hidpi()
         app = QApplication.instance() or QApplication(sys.argv)
         QMessageBox.critical(None, "GDFO Startup Error", message)
     except Exception:
@@ -63,6 +77,7 @@ def main(argv: list[str] | None = None) -> int:
         from PySide6.QtWidgets import QApplication
         from gdfo.ui.main_window import ForensicsMainWindow
 
+        _configure_hidpi()
         app = QApplication(sys.argv)
         icon_path = get_resource_path("assets/gdfo.ico")
         if icon_path.exists():

@@ -1,0 +1,411 @@
+"""End-to-end tests for keypen logging, VK/Ctrl handling, reconstruction, and PDF/MD/TXT/JSON reports."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from PySide6.QtPdf import QPdfDocument
+from pynput.keyboard import Key, KeyCode
+
+import gdfo.keypen as keypen_mod
+from gdfo.db.database import ForensicsDatabase
+from gdfo.reporting.external_log_reader import (
+    _reconstruct_typed_text,
+    load_external_keylogger_log,
+)
+from gdfo.reporting.pdf_generator import ConsolidatedPDFGenerator, _chunk_text_for_pdf
+
+
+class _FakeListener:
+    """In-memory replacement for pynput.keyboard.Listener."""
+
+    def __init__(self, on_press=None, on_release=None):
+        self.on_press = on_press
+        self.on_release = on_release
+        self.running = False
+        self.stopped = False
+
+    def start(self):
+        self.running = True
+
+    def stop(self):
+        self.running = False
+        self.stopped = True
+
+    def join(self):
+        return None
+
+
+def _make_fake_listener_factory(created: list[_FakeListener]):
+    def _factory(on_press=None, on_release=None):
+        inst = _FakeListener(on_press=on_press, on_release=on_release)
+        created.append(inst)
+        return inst
+
+    return _factory
+
+
+def _extract_pdf_pages(pdf_path: Path) -> list[str]:
+    doc = QPdfDocument()
+    status = doc.load(str(pdf_path))
+    assert status == QPdfDocument.Error.None_, f"Failed to load PDF {pdf_path}: {status}"
+    pages = [doc.getAllText(i).text() for i in range(doc.pageCount())]
+    doc.close()
+    return pages
+
+
+def _press_seq(listener: _FakeListener, events: list, clock: list[float], step: float = 0.05) -> None:
+    """Replay ('press'|'release', key) tuples advancing a fake monotonic clock."""
+    for kind, key in events:
+        clock[0] += step
+        if kind == "press":
+            listener.on_press(key)
+        elif kind == "release":
+            listener.on_release(key)
+        else:
+            raise ValueError(f"Unknown event kind: {kind}")
+
+
+def test_keypen_simulated_session_and_edge_cases(tmp_path, monkeypatch):
+    created: list[_FakeListener] = []
+    clock = [100.0]
+    monkeypatch.setattr(keypen_mod, "Listener", _make_fake_listener_factory(created))
+    monkeypatch.setattr(keypen_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(keypen_mod, "_active_listener", None)
+    monkeypatch.setattr(keypen_mod, "_active_log_path", None)
+
+    def _run_case(name: str, events: list, step: float = 0.05) -> tuple[str, str]:
+        log_path = tmp_path / f"{name}.txt"
+        listener = keypen_mod.start_keypen_listener(log_path)
+        _press_seq(listener, events, clock, step=step)
+        listener.stop()
+        raw = log_path.read_text(encoding="utf-8")
+        return raw, _reconstruct_typed_text(raw)
+
+    # 1. Typos + Backspace: h i space s a [2x Backspace] d a -> "hi da"
+    raw, recon = _run_case(
+        "typos",
+        [
+            ("press", KeyCode.from_char("h")),
+            ("press", KeyCode.from_char("i")),
+            ("press", Key.space),
+            ("press", KeyCode.from_char("s")),
+            ("press", KeyCode.from_char("a")),
+            ("press", Key.backspace),
+            ("press", Key.backspace),
+            ("press", KeyCode.from_char("d")),
+            ("press", KeyCode.from_char("a")),
+        ],
+    )
+    assert recon == "hi da", f"raw={raw!r}"
+
+    # 2. Backspace after space deletes the space: a b c space [Backspace] d -> "abcd"
+    raw, recon = _run_case(
+        "bs_after_space",
+        [
+            ("press", KeyCode.from_char("a")),
+            ("press", KeyCode.from_char("b")),
+            ("press", KeyCode.from_char("c")),
+            ("press", Key.space),
+            ("press", Key.backspace),
+            ("press", KeyCode.from_char("d")),
+        ],
+    )
+    assert recon == "abcd", f"raw={raw!r}"
+
+    # 3. Backspace does not delete newline
+    raw, recon = _run_case(
+        "bs_newline",
+        [
+            *[("press", KeyCode.from_char(ch)) for ch in "line1"],
+            ("press", Key.enter),
+            ("press", Key.backspace),
+            *[("press", KeyCode.from_char(ch)) for ch in "line2"],
+        ],
+    )
+    assert recon == "line1\nline2", f"raw={raw!r}"
+
+    # 4. Tab expands to 4 spaces
+    raw, recon = _run_case(
+        "tab",
+        [
+            ("press", KeyCode.from_char("a")),
+            ("press", Key.tab),
+            ("press", KeyCode.from_char("b")),
+        ],
+    )
+    assert recon == "a    b", f"raw={raw!r}"
+
+    # 5. Numpad digits via KeyCode(vk=96..105, char=None) and operators 106..111
+    numpad_digits = [105, 102, 104, 104, 100, 102, 101]
+    raw, recon = _run_case(
+        "numpad",
+        [
+            *[("press", KeyCode(vk=vk, char=None)) for vk in numpad_digits],
+            ("press", Key.space),
+            ("press", KeyCode(vk=105, char=None)),
+            ("press", KeyCode(vk=100, char=None)),
+            *[("press", KeyCode(vk=vk, char=None)) for vk in range(106, 112)],
+            ("press", "<105>"),
+        ],
+    )
+    assert "<105>" not in raw
+    assert "<102>" not in raw
+    assert raw == "9688465 94*+,-./9"
+    assert recon == "9688465 94*+,-./9"
+
+    # 6. Legacy <96>..<111> tokens in raw log reconstruct cleanly while preview stays raw
+    legacy_log = tmp_path / "legacy_vk.txt"
+    legacy_raw = "".join(f"<{vk}>" for vk in [105, 102, 104, 104, 100, 102, 101]) + " <105><100><106><107><108><109><110><111>"
+    legacy_log.write_text(legacy_raw, encoding="utf-8")
+    legacy_summary = load_external_keylogger_log(legacy_log)
+    assert legacy_summary is not None
+    assert legacy_summary.preview_lines[0] == legacy_raw
+    assert legacy_summary.reconstructed_text == "9688465 94*+,-./"
+
+    # 7. Function keys F1..F12
+    fn_events = [("press", getattr(Key, f"f{i}")) for i in range(1, 13)]
+    raw, recon = _run_case("fn_keys", fn_events)
+    for i in range(1, 13):
+        assert f"[fn+F{i}]" in raw
+        assert f"[fn+F{i}]" in recon
+
+    # 8. Windows Ctrl+C/V/X combos (with duplicate ctrl press events)
+    raw, recon = _run_case(
+        "ctrl_combos",
+        [
+            ("press", Key.ctrl_l),
+            ("press", Key.ctrl_l),
+            ("press", KeyCode.from_char("\x03")),
+            ("release", Key.ctrl_l),
+            ("press", Key.ctrl_r),
+            ("press", KeyCode.from_char("\x16")),
+            ("release", Key.ctrl_r),
+            ("press", Key.ctrl_l),
+            ("press", KeyCode.from_char("\x18")),
+            ("release", Key.ctrl_l),
+        ],
+    )
+    assert "[cntrl+C]" in raw and "[cntrl+V]" in raw and "[cntrl+X]" in raw
+    assert recon == "[cntrl+C][cntrl+V][cntrl+X]"
+
+    # 9. Stale Ctrl recovery: Ctrl_L pressed with NO release, then 'a' and 'b' MUST be logged
+    raw, recon = _run_case(
+        "stale_ctrl",
+        [
+            ("press", Key.ctrl_l),
+            ("press", Key.ctrl_l),
+            ("press", KeyCode.from_char("a")),
+            ("press", KeyCode.from_char("b")),
+        ],
+    )
+    assert raw == "ab"
+    assert recon == "ab"
+
+    # 10. Single in-process listener guard
+    same_path = tmp_path / "singleton.txt"
+    l1 = keypen_mod.start_keypen_listener(same_path)
+    l2 = keypen_mod.start_keypen_listener(same_path)
+    assert l1 is l2
+    other_path = tmp_path / "singleton2.txt"
+    l3 = keypen_mod.start_keypen_listener(other_path)
+    assert l3 is not l1
+    assert l1.stopped is True
+    assert l3.running is True
+    l3.stop()
+
+
+def test_printable_repeat_guard_only_blocks_rapid_duplicates(tmp_path, monkeypatch):
+    created: list[_FakeListener] = []
+    clock = [1.0]
+    monkeypatch.setattr(keypen_mod, "Listener", _make_fake_listener_factory(created))
+    monkeypatch.setattr(keypen_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(keypen_mod, "_active_listener", None)
+    monkeypatch.setattr(keypen_mod, "_active_log_path", None)
+
+    log_path = tmp_path / "repeat.txt"
+    listener = keypen_mod.start_keypen_listener(log_path)
+
+    # Identical printable char within 25ms is ignored
+    clock[0] = 1.000
+    listener.on_press(KeyCode.from_char("a"))
+    clock[0] = 1.010
+    listener.on_press(KeyCode.from_char("a"))
+    # After 25ms it is logged
+    clock[0] = 1.030
+    listener.on_press(KeyCode.from_char("a"))
+
+    # Rapid Backspace repeats (1ms apart) are ALL logged
+    for offset in (0.001, 0.002, 0.003):
+        clock[0] = 1.030 + offset
+        listener.on_press(Key.backspace)
+
+    # Printable after Backspace within 25ms is NOT dropped
+    clock[0] = 1.040
+    listener.on_press(KeyCode.from_char("z"))
+    clock[0] = 1.041
+    listener.on_press(Key.backspace)
+    clock[0] = 1.042
+    listener.on_press(KeyCode.from_char("z"))
+
+    listener.stop()
+    raw = log_path.read_text(encoding="utf-8")
+    assert raw.count("[BACKSPACE]") == 4
+    assert raw.startswith("aa [BACKSPACE] ")
+    assert raw.endswith("z [BACKSPACE] z")
+
+
+def test_e2e_keypen_to_pdf_md_txt_json_and_toc(tmp_path, monkeypatch):
+    created: list[_FakeListener] = []
+    clock = [500.0]
+    monkeypatch.setattr(keypen_mod, "Listener", _make_fake_listener_factory(created))
+    monkeypatch.setattr(keypen_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(keypen_mod, "_active_listener", None)
+    monkeypatch.setattr(keypen_mod, "_active_log_path", None)
+
+    log_file = tmp_path / "log.txt"
+    listener = keypen_mod.start_keypen_listener(log_file)
+
+    events: list = []
+    # Header line with typo fix, Tab, numpad, Ctrl+C, Fn+F1
+    events += [("press", KeyCode.from_char(ch)) for ch in "START_E2E "]
+    events += [("press", KeyCode.from_char("x")), ("press", Key.backspace)]
+    events += [("press", KeyCode.from_char(ch)) for ch in "OK"]
+    events += [("press", Key.tab)]
+    events += [("press", KeyCode(vk=vk, char=None)) for vk in [105, 102, 104, 104, 100, 102, 101]]
+    events += [("press", Key.space), ("press", KeyCode(vk=105, char=None)), ("press", KeyCode(vk=100, char=None))]
+    events += [("press", Key.ctrl_l), ("press", KeyCode.from_char("\x03")), ("release", Key.ctrl_l)]
+    events += [("press", Key.f1), ("press", Key.enter)]
+
+    # 20 distinct lines (exceeds old 15-line cap) and a long line > 1000 chars (exceeds old 160-char cap)
+    long_body = ("segment_" + "abcdefghij" * 2) * 40  # 1120 chars
+    for ch in long_body:
+        events.append(("press", KeyCode.from_char(ch)))
+    events.append(("press", Key.enter))
+    for i in range(1, 20):
+        for ch in f"LineItem_{i:02d}_Value":
+            events.append(("press", KeyCode.from_char(ch)))
+        events.append(("press", Key.enter))
+
+    # Stale Ctrl + final tail marker
+    events += [("press", Key.ctrl_l)]
+    for ch in "FINAL_TAIL_TOKEN_42":
+        events.append(("press", KeyCode.from_char(ch)))
+
+    _press_seq(listener, events, clock, step=0.05)
+    listener.stop()
+
+    db = ForensicsDatabase(tmp_path / "e2e.db")
+    result = ConsolidatedPDFGenerator(db).generate_report(
+        output_dir=tmp_path / "reports",
+        external_log_path=log_file,
+    )
+    db.close()
+
+    assert result.overall_health == "HEALTHY"
+    assert result.pdf_path.exists()
+
+    pages = _extract_pdf_pages(result.pdf_path)
+    assert len(pages) >= 4
+    # Page 2 TOC must list Section 12
+    assert "12. Linked External Keylogger Log" in pages[1]
+
+    full_pdf_text = "\n".join(pages)
+    compact_pdf = re.sub(r"\s+", "", full_pdf_text)
+
+    assert "Reconstructed Typed Text (Backspaces Applied):" in full_pdf_text
+    assert "START_E2E" in full_pdf_text
+    assert "9688465 94" in full_pdf_text
+    assert "[cntrl+C]" in full_pdf_text
+    assert "[fn+F1]" in full_pdf_text
+    assert "LineItem_19_Value" in full_pdf_text
+    assert "FINAL_TAIL_TOKEN_42" in compact_pdf
+    assert "(cont.)" in full_pdf_text
+
+    # Markdown, TXT, and JSON contain full reconstructed text and all preview lines
+    md_text = result.markdown_path.read_text(encoding="utf-8")
+    txt_text = result.txt_path.read_text(encoding="utf-8")
+    json_data = json.loads(result.json_path.read_text(encoding="utf-8"))
+    ext_json = json_data["external_keylogger_log"]
+
+    assert ext_json["status"] == "AVAILABLE"
+    assert len(ext_json["preview_lines"]) >= 21
+    assert long_body in ext_json["reconstructed_text"]
+    assert "LineItem_19_Value" in ext_json["reconstructed_text"]
+    assert "FINAL_TAIL_TOKEN_42" in ext_json["reconstructed_text"]
+    assert long_body in md_text
+    assert "FINAL_TAIL_TOKEN_42" in md_text
+    assert long_body in txt_text
+    assert "FINAL_TAIL_TOKEN_42" in txt_text
+
+
+def test_stress_15000_chars_no_spaces_paginates_without_clipping(tmp_path):
+    head_marker = "HEADMARKER_1122334455_"
+    tail_marker = "_TAILMARKER_9876543210_END"
+    stress_raw = (
+        f"{head_marker}"
+        + ("i" * 15000)
+        + "1234567890"
+        + " [cntrl+C] "
+        + " [fn+F12] "
+        + tail_marker
+    )
+
+    # Verify chunker hard-splits unbroken strings cleanly
+    chunks = _chunk_text_for_pdf(stress_raw, max_chars=800)
+    assert len(chunks) >= 19
+    assert all(len(c) <= 800 for c in chunks)
+
+    log_file = tmp_path / "stress.txt"
+    log_file.write_text(stress_raw, encoding="utf-8")
+
+    db = ForensicsDatabase(tmp_path / "stress.db")
+    result = ConsolidatedPDFGenerator(db).generate_report(
+        output_dir=tmp_path / "reports",
+        external_log_path=log_file,
+    )
+    db.close()
+
+    assert result.overall_health == "HEALTHY"
+    assert result.pdf_path.exists()
+
+    pages = _extract_pdf_pages(result.pdf_path)
+    full_pdf_text = "\n".join(pages)
+    compact_pdf = re.sub(r"\s+", "", full_pdf_text)
+
+    # Locate Section 12 start and tail pages (exclude Page 2 TOC index 1)
+    sec12_pages = [
+        idx
+        for idx, p in enumerate(pages)
+        if idx >= 2 and "Reconstructed Typed Text (Backspaces Applied):" in p
+    ]
+    assert sec12_pages, "Section 12 missing from report body pages"
+    first_sec12_page = sec12_pages[0]
+
+    tail_pages = [
+        idx
+        for idx, p in enumerate(pages)
+        if idx >= first_sec12_page and tail_marker in re.sub(r"\s+", "", p)
+    ]
+    assert tail_pages, "Stress test tail marker clipped or missing from PDF!"
+    assert tail_pages[-1] > first_sec12_page, "Expected Section 12 to span multiple PDF pages"
+
+    assert head_marker in compact_pdf
+    assert "[cntrl+C]" in compact_pdf
+    assert "[fn+F12]" in compact_pdf
+    assert "(cont.)" in full_pdf_text
+    assert "(cont. 2)" in full_pdf_text
+
+    # Markdown, TXT, JSON also retain full content without truncation
+    md_text = result.markdown_path.read_text(encoding="utf-8")
+    txt_text = result.txt_path.read_text(encoding="utf-8")
+    json_data = json.loads(result.json_path.read_text(encoding="utf-8"))
+    ext_json = json_data["external_keylogger_log"]
+
+    assert head_marker in ext_json["reconstructed_text"]
+    assert tail_marker in ext_json["reconstructed_text"]
+    assert tail_marker in ext_json["preview_lines"][0]
+    assert tail_marker in md_text
+    assert tail_marker in txt_text

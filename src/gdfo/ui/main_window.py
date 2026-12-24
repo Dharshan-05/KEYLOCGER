@@ -11,8 +11,8 @@ from pathlib import Path
 
 import psutil
 
-from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QSettings, Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -31,6 +31,8 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QStackedWidget,
@@ -73,14 +75,44 @@ NAV_ITEMS = [
     "Settings",
 ]
 
+NAV_SHORT_LABELS = ["OV", "LM", "SH", "KB", "AA", "AM", "RP", "ST"]
 
-def _make_table(headers: list[str]) -> QTableWidget:
+BP_COMPACT = 1050
+BP_MEDIUM = 1400
+BP_SPLITTER_VERTICAL = 1100
+
+
+def _wrap_scrollable(widget: QWidget) -> QScrollArea:
+    """Wrap a page widget in a responsive borderless scroll area."""
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.Shape.NoFrame)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    scroll.setWidget(widget)
+    return scroll
+
+
+def _make_table(headers: list[str], *, compact_cols: set[int] | None = None) -> QTableWidget:
     tbl = QTableWidget(0, len(headers))
     tbl.setHorizontalHeaderLabels(headers)
     tbl.setAlternatingRowColors(True)
     tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
     tbl.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-    tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+    tbl.setWordWrap(False)
+    tbl.setTextElideMode(Qt.TextElideMode.ElideRight)
+    tbl.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    tbl.setMinimumHeight(180)
+    tbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+    hdr = tbl.horizontalHeader()
+    hdr.setMinimumSectionSize(72)
+    hdr.setStretchLastSection(True)
+    compact = compact_cols or set()
+    for col_idx in range(len(headers)):
+        if col_idx in compact:
+            hdr.setSectionResizeMode(col_idx, QHeaderView.ResizeMode.ResizeToContents)
+        else:
+            hdr.setSectionResizeMode(col_idx, QHeaderView.ResizeMode.Stretch)
     return tbl
 
 
@@ -121,12 +153,17 @@ class ForensicsMainWindow(QMainWindow):
         self._quitting: bool = False
         self._keypen_proc: subprocess.Popen | None = None
         self._keypen_listener: object | None = None
+        self._sidebar_collapsed: bool = False
+        self._sidebar_user_override: bool | None = None
+        self._current_breakpoint: str = ""
 
         self.setWindowTitle("GDFO — Global Digital Forensics & Observation")
-        self.resize(1360, 860)
+        self.setMinimumSize(900, 600)
         self.setStyleSheet(DARK_CRIMSON_QSS)
 
         self._build_ui()
+        self._restore_window_geometry()
+        self._apply_responsive_layout(self.width())
         self._setup_tray()
 
         self._refresh_timer = QTimer(self)
@@ -134,8 +171,6 @@ class ForensicsMainWindow(QMainWindow):
         self._refresh_timer.start(500)
 
         self.refresh_all_views()
-        if self.config.auto_start_monitoring_on_launch and self.config.keyboard_consent_granted:
-            QTimer.singleShot(250, self._start_monitoring)
 
     def _on_activity(self, _scope: str, _reason: str) -> None:
         pass
@@ -146,39 +181,44 @@ class ForensicsMainWindow(QMainWindow):
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
 
-        # Left sidebar
-        sidebar_frame = QFrame()
-        sidebar_frame.setFixedWidth(228)
-        sidebar_frame.setStyleSheet("QFrame { background-color: #14171D; border-right: 1px solid #232834; }")
-        sidebar_layout = QVBoxLayout(sidebar_frame)
+        # Left sidebar (adaptive/collapsible)
+        self.sidebar_frame = QFrame()
+        self.sidebar_frame.setMinimumWidth(180)
+        self.sidebar_frame.setMaximumWidth(240)
+        self.sidebar_frame.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+        self.sidebar_frame.setStyleSheet("QFrame { background-color: #14171D; border-right: 1px solid #232834; }")
+        sidebar_layout = QVBoxLayout(self.sidebar_frame)
         sidebar_layout.setContentsMargins(0, 0, 0, 0)
         sidebar_layout.setSpacing(0)
 
         brand_box = QFrame()
-        brand_box.setStyleSheet("QFrame { background-color: #14171D; border-bottom: 2px solid #B91C1C; padding: 14px 14px; }")
+        brand_box.setStyleSheet("QFrame { background-color: #14171D; border-bottom: 2px solid #B91C1C; padding: 14px 10px; }")
         brand_lay = QVBoxLayout(brand_box)
         brand_lay.setContentsMargins(4, 2, 4, 2)
         brand_lay.setSpacing(2)
-        brand = QLabel("GDFO // FORENSICS")
-        brand.setStyleSheet("font-size: 15px; font-weight: 800; color: #FFFFFF; border: none;")
-        brand_sub = QLabel("Global Observation & Audit")
-        brand_sub.setStyleSheet("font-size: 11px; color: #94A3B8; border: none;")
-        brand_lay.addWidget(brand)
-        brand_lay.addWidget(brand_sub)
+        self.brand_lbl = QLabel("GDFO // FORENSICS")
+        self.brand_lbl.setStyleSheet("font-size: 11pt; font-weight: 800; color: #FFFFFF; border: none;")
+        self.brand_sub = QLabel("Global Observation & Audit")
+        self.brand_sub.setStyleSheet("font-size: 8.5pt; color: #94A3B8; border: none;")
+        brand_lay.addWidget(self.brand_lbl)
+        brand_lay.addWidget(self.brand_sub)
         sidebar_layout.addWidget(brand_box)
 
         self.nav_list = QListWidget()
         self.nav_list.setObjectName("SidebarNav")
-        for item in NAV_ITEMS:
-            self.nav_list.addItem(item)
+        for label in NAV_ITEMS:
+            self.nav_list.addItem(label)
+            it = self.nav_list.item(self.nav_list.count() - 1)
+            if it is not None:
+                it.setToolTip(label)
         self.nav_list.setCurrentRow(0)
         self.nav_list.currentRowChanged.connect(self._on_nav_changed)
         sidebar_layout.addWidget(self.nav_list)
 
-        sidebar_footer = QLabel("BLACKVERSE • v0.3.1")
-        sidebar_footer.setStyleSheet("padding: 10px 14px; font-size: 11px; color: #64748B; border-top: 1px solid #232834;")
-        sidebar_layout.addWidget(sidebar_footer)
-        root_layout.addWidget(sidebar_frame)
+        self.sidebar_footer = QLabel("BLACKVERSE • v0.3.1")
+        self.sidebar_footer.setStyleSheet("padding: 10px 14px; font-size: 8pt; color: #64748B; border-top: 1px solid #232834;")
+        sidebar_layout.addWidget(self.sidebar_footer)
+        root_layout.addWidget(self.sidebar_frame)
 
         # Right content area
         right_widget = QWidget()
@@ -193,19 +233,23 @@ class ForensicsMainWindow(QMainWindow):
         top_bar.setContentsMargins(12, 8, 12, 8)
         top_bar.setSpacing(10)
 
-        self.consent_chk = QCheckBox("Keyboard Consent")
-        self.consent_chk.setChecked(self.config.keyboard_consent_granted)
-        self.consent_chk.toggled.connect(self._on_consent_toggled)
-        top_bar.addWidget(self.consent_chk)
+        self.sidebar_toggle_btn = QPushButton("☰")
+        self.sidebar_toggle_btn.setToolTip("Toggle sidebar navigation")
+        self.sidebar_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sidebar_toggle_btn.setMaximumWidth(40)
+        self.sidebar_toggle_btn.setStyleSheet("padding: 5px 8px; font-weight: 700;")
+        self.sidebar_toggle_btn.clicked.connect(self._toggle_sidebar)
+        top_bar.addWidget(self.sidebar_toggle_btn)
 
-        self.session_status_lbl = QLabel("Session: IDLE")
+        self.session_status_lbl = QLabel("MONITORING: IDLE")
+        self.session_status_lbl.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         self.session_status_lbl.setStyleSheet(
             "padding: 5px 12px; border-radius: 5px; background-color: #1E242E; "
             "border: 1px solid #334155; color: #F87171; font-weight: 700;"
         )
         top_bar.addWidget(self.session_status_lbl)
 
-        top_bar.addStretch()
+        top_bar.addStretch(1)
 
         self.start_btn = QPushButton("START MONITORING")
         self.start_btn.setObjectName("PrimaryBtn")
@@ -225,21 +269,21 @@ class ForensicsMainWindow(QMainWindow):
 
         right_layout.addWidget(top_frame)
 
-        # Pages stack
+        # Pages stack (every page wrapped in a responsive scroll area)
         self.stack = QStackedWidget()
-        self.stack.addWidget(self._build_overview_page())
-        self.stack.addWidget(self._build_live_monitor_page())
-        self.stack.addWidget(self._build_session_history_page())
-        self.stack.addWidget(self._build_keyboard_page())
-        self.stack.addWidget(self._build_app_activity_page())
+        self.stack.addWidget(_wrap_scrollable(self._build_overview_page()))
+        self.stack.addWidget(_wrap_scrollable(self._build_live_monitor_page()))
+        self.stack.addWidget(_wrap_scrollable(self._build_session_history_page()))
+        self.stack.addWidget(_wrap_scrollable(self._build_keyboard_page()))
+        self.stack.addWidget(_wrap_scrollable(self._build_app_activity_page()))
         self.app_access_page = ApplicationAccessManagerPage(
             self.monitor.app_access,
             on_view_history=self._jump_to_app_history,
-            on_permissions_changed=self._populate_apps_list,
+            on_permissions_changed=lambda: None,
         )
-        self.stack.addWidget(self.app_access_page)
-        self.stack.addWidget(self._build_reports_page())
-        self.stack.addWidget(self._build_settings_page())
+        self.stack.addWidget(_wrap_scrollable(self.app_access_page))
+        self.stack.addWidget(_wrap_scrollable(self._build_reports_page()))
+        self.stack.addWidget(_wrap_scrollable(self._build_settings_page()))
         right_layout.addWidget(self.stack)
 
         root_layout.addWidget(right_widget)
@@ -280,42 +324,6 @@ class ForensicsMainWindow(QMainWindow):
         self.nav_list.setCurrentRow(idx)
         self.refresh_all_views()
 
-    def _on_consent_toggled(self, checked: bool) -> None:
-        self.config.keyboard_consent_granted = checked
-        self.security.set_keyboard_consent(checked)
-        if not checked and self.monitor.keyboard.is_running:
-            self.monitor.keyboard.stop()
-
-    def _confirm_content_tracking(self) -> bool:
-        apps_txt = ", ".join(self.config.content_tracking_apps) or "(none selected)"
-        roots_txt = ", ".join(self.config.watched_roots) or "(none configured — add in Settings)"
-        reply = QMessageBox.question(
-            self,
-            "Confirm Content Tracking",
-            "Enable exact document content tracking for your selected apps and watched folders?\n\n"
-            f"Selected Apps: {apps_txt}\n"
-            f"Watched Folders: {roots_txt}\n\n"
-            "Only non-sensitive documents in Watched Folders (or authorized editor streams) "
-            "edited by your selected apps will be recorded. Passwords, .env files, and "
-            "credentials are never recorded.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
-        )
-        return reply == QMessageBox.StandardButton.Yes
-
-    def _on_content_consent_toggled(self, checked: bool) -> None:
-        if checked and not self._confirm_content_tracking():
-            self.content_consent_chk.blockSignals(True)
-            self.content_consent_chk.setChecked(False)
-            self.content_consent_chk.blockSignals(False)
-            self.config.content_tracking_consent_granted = False
-            if hasattr(self, "set_content_consent_chk"):
-                self.set_content_consent_chk.setChecked(False)
-            return
-        self.config.content_tracking_consent_granted = checked
-        if hasattr(self, "set_content_consent_chk"):
-            self.set_content_consent_chk.setChecked(checked)
-
     def _make_page_header(self, title_text: str, subtitle_text: str, actions: list[QPushButton] | None = None) -> QFrame:
         hdr_frame = QFrame()
         hdr_frame.setStyleSheet(
@@ -327,13 +335,15 @@ class ForensicsMainWindow(QMainWindow):
         tbox = QVBoxLayout()
         tbox.setSpacing(2)
         t_lbl = QLabel(title_text)
-        t_lbl.setStyleSheet("font-size: 17px; font-weight: 700; color: #F8FAFC; border: none;")
+        t_lbl.setWordWrap(True)
+        t_lbl.setStyleSheet("font-size: 12.5pt; font-weight: 700; color: #F8FAFC; border: none;")
         s_lbl = QLabel(subtitle_text)
-        s_lbl.setStyleSheet("font-size: 12px; color: #94A3B8; border: none;")
+        s_lbl.setWordWrap(True)
+        s_lbl.setStyleSheet("font-size: 9pt; color: #94A3B8; border: none;")
         tbox.addWidget(t_lbl)
         tbox.addWidget(s_lbl)
-        hdr.addLayout(tbox)
-        hdr.addStretch()
+        hdr.addLayout(tbox, 1)
+        hdr.addStretch(0)
         for btn in actions or []:
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             hdr.addWidget(btn)
@@ -351,21 +361,23 @@ class ForensicsMainWindow(QMainWindow):
             )
         )
 
-        cards = QGridLayout()
-        cards.setSpacing(10)
+        self._ov_cards_grid = QGridLayout()
+        self._ov_cards_grid.setSpacing(10)
         self.ov_sessions = QLabel("Sessions: 0")
         self.ov_keys = QLabel("Total Key Presses: 0")
         self.ov_apps = QLabel("App Intervals: 0")
         self.ov_files = QLabel("File Events: 0")
         self.ov_report = QLabel("Latest Report: None")
+        self._ov_cards = [self.ov_sessions, self.ov_keys, self.ov_apps, self.ov_files, self.ov_report]
         accents = ["#B91C1C", "#3B82F6", "#10B981", "#F59E0B", "#8B5CF6"]
-        for idx, lbl in enumerate([self.ov_sessions, self.ov_keys, self.ov_apps, self.ov_files, self.ov_report]):
+        for idx, lbl in enumerate(self._ov_cards):
+            lbl.setWordWrap(True)
             lbl.setStyleSheet(
                 f"padding: 12px 14px; background-color: #14171D; border: 1px solid #262C38; "
-                f"border-top: 2px solid {accents[idx]}; border-radius: 8px; font-weight: 700; font-size: 13px; color: #F8FAFC;"
+                f"border-top: 2px solid {accents[idx]}; border-radius: 8px; font-weight: 700; font-size: 9.75pt; color: #F8FAFC;"
             )
-            cards.addWidget(lbl, idx // 3, idx % 3)
-        layout.addLayout(cards)
+            self._ov_cards_grid.addWidget(lbl, idx // 3, idx % 3)
+        layout.addLayout(self._ov_cards_grid)
 
         tbl_card = QFrame()
         tbl_card.setStyleSheet("QFrame { background-color: #14171D; border: 1px solid #262C38; border-radius: 8px; }")
@@ -375,7 +387,7 @@ class ForensicsMainWindow(QMainWindow):
         ev_hdr = QLabel("Recent Forensic Events")
         ev_hdr.setStyleSheet("font-size: 13px; font-weight: 700; color: #E2E8F0; border: none;")
         tbl_lay.addWidget(ev_hdr)
-        self.ov_events_tbl = _make_table(["IST Timestamp", "Source", "Type", "Confidence", "Summary"])
+        self.ov_events_tbl = _make_table(["IST Timestamp", "Source", "Type", "Confidence", "Summary"], compact_cols={1, 3})
         tbl_lay.addWidget(self.ov_events_tbl)
         layout.addWidget(tbl_card, 1)
         return page
@@ -399,7 +411,7 @@ class ForensicsMainWindow(QMainWindow):
         )
         layout.addWidget(self.lm_health_lbl)
 
-        self.lm_events_tbl = _make_table(["UTC", "IST", "Source", "Type", "Confidence", "Summary"])
+        self.lm_events_tbl = _make_table(["UTC", "IST", "Source", "Type", "Confidence", "Summary"], compact_cols={2, 4})
         layout.addWidget(self.lm_events_tbl, 1)
         return page
 
@@ -420,7 +432,7 @@ class ForensicsMainWindow(QMainWindow):
             )
         )
 
-        self.sess_tbl = _make_table(["Session ID", "State", "Start IST", "Stop IST", "Active (s)", "Idle (s)"])
+        self.sess_tbl = _make_table(["Session ID", "State", "Start IST", "Stop IST", "Active (s)", "Idle (s)"], compact_cols={1, 4, 5})
         layout.addWidget(self.sess_tbl, 1)
         return page
 
@@ -522,6 +534,8 @@ class ForensicsMainWindow(QMainWindow):
 
         # Complete interactive 104/105-key Windows keyboard heatmap
         self.full_keyboard = FullKeyboardWidget()
+        self.full_keyboard.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.full_keyboard.setMinimumHeight(260)
         self.full_keyboard.keySelected.connect(self._on_keyboard_key_selected)
         layout.addWidget(self.full_keyboard)
 
@@ -538,11 +552,11 @@ class ForensicsMainWindow(QMainWindow):
         self.fn_summary_lbl.setStyleSheet("color: #CBD5E1; font-size: 12px;")
         layout.addWidget(self.fn_summary_lbl)
 
-        self.fn_layer_tbl = _make_table(["Fn Combination", "Status / Intensity", "Count", "Last Used (IST)"])
-        self.fn_layer_tbl.setMaximumHeight(160)
+        self.fn_layer_tbl = _make_table(["Fn Combination", "Status / Intensity", "Count", "Last Used (IST)"], compact_cols={2})
+        self.fn_layer_tbl.setMinimumHeight(140)
         layout.addWidget(self.fn_layer_tbl)
 
-        self.kb_tbl = _make_table(["App", "Window IST", "Total Keys", "KPM", "Avg Hold (ms)", "Shortcuts"])
+        self.kb_tbl = _make_table(["App", "Window IST", "Total Keys", "KPM", "Avg Hold (ms)", "Shortcuts"], compact_cols={2, 3, 4})
         layout.addWidget(self.kb_tbl)
         return page
 
@@ -558,108 +572,8 @@ class ForensicsMainWindow(QMainWindow):
             )
         )
 
-        self.app_tbl = _make_table(["Application", "PID", "Start UTC", "End UTC", "Duration (s)", "Confidence"])
+        self.app_tbl = _make_table(["Application", "PID", "Start UTC", "End UTC", "Duration (s)", "Confidence"], compact_cols={1, 4, 5})
         layout.addWidget(self.app_tbl, 1)
-        return page
-
-    # -------------------- PAGE 5: DOCUMENT RECORDER --------------------
-    def _build_document_recorder_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        hdr = QHBoxLayout()
-        title = QLabel("Authorized Document Text Recorder & File Activity")
-        title.setStyleSheet("font-size: 16px; font-weight: bold;")
-        hdr.addWidget(title)
-        hdr.addStretch()
-        open_btn = QPushButton("Open Document...")
-        open_btn.clicked.connect(self._open_editor_file)
-        hdr.addWidget(open_btn)
-        save_btn = QPushButton("Save & Record Snapshot")
-        save_btn.setObjectName("PrimaryBtn")
-        save_btn.clicked.connect(self._save_editor_file)
-        hdr.addWidget(save_btn)
-        layout.addLayout(hdr)
-
-        self.doc_file_lbl = QLabel("No document open.")
-        layout.addWidget(self.doc_file_lbl)
-
-        self.doc_editor = QTextEdit()
-        self.doc_editor.setPlaceholderText("Open an authorized text/notes document to record incremental edits and snapshots...")
-        self.doc_editor.textChanged.connect(self._on_editor_text_changed)
-        self.doc_editor.setMaximumHeight(220)
-        layout.addWidget(self.doc_editor)
-
-        self.doc_events_tbl = _make_table(["IST", "File", "Action", "State", "Inserted / Deleted"])
-        layout.addWidget(self.doc_events_tbl)
-        return page
-
-    # -------------------- PAGE 6: EXACT TEXT HISTORY --------------------
-    def _build_exact_text_history_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        hdr = QHBoxLayout()
-        title = QLabel("Exact Document Text History & Forensic Review")
-        title.setStyleSheet("font-size: 16px; font-weight: bold;")
-        hdr.addWidget(title)
-        hdr.addStretch()
-
-        prev_btn = QPushButton("Prev Change")
-        prev_btn.clicked.connect(lambda: self._step_eth_row(-1))
-        hdr.addWidget(prev_btn)
-        next_btn = QPushButton("Next Change")
-        next_btn.clicked.connect(lambda: self._step_eth_row(1))
-        hdr.addWidget(next_btn)
-        exp_btn = QPushButton("Export History JSON")
-        exp_btn.setObjectName("PrimaryBtn")
-        exp_btn.clicked.connect(self._export_exact_text_history)
-        hdr.addWidget(exp_btn)
-        layout.addLayout(hdr)
-
-        flt = QHBoxLayout()
-        flt.addWidget(QLabel("Document:"))
-        self.eth_doc_combo = QComboBox()
-        self.eth_doc_combo.addItem("All Documents")
-        self.eth_doc_combo.currentIndexChanged.connect(self._refresh_exact_text_history)
-        flt.addWidget(self.eth_doc_combo, 2)
-
-        flt.addWidget(QLabel("Session:"))
-        self.eth_sess_combo = QComboBox()
-        self.eth_sess_combo.addItem("All Sessions")
-        self.eth_sess_combo.currentIndexChanged.connect(self._refresh_exact_text_history)
-        flt.addWidget(self.eth_sess_combo, 1)
-
-        flt.addWidget(QLabel("Search:"))
-        self.eth_search_edit = QLineEdit()
-        self.eth_search_edit.setPlaceholderText("Search recorded text...")
-        self.eth_search_edit.textChanged.connect(self._refresh_exact_text_history)
-        flt.addWidget(self.eth_search_edit, 1)
-        layout.addLayout(flt)
-
-        self.eth_info_lbl = QLabel("Select a document or event to inspect exact recorded text and reconstructed state.")
-        self.eth_info_lbl.setStyleSheet("color: #94A3B8; font-size: 12px;")
-        layout.addWidget(self.eth_info_lbl)
-
-        self.eth_tbl = _make_table(["Seq", "IST Timestamp", "Action", "Editor", "State", "Preview"])
-        self.eth_tbl.itemSelectionChanged.connect(self._on_eth_row_selected)
-        layout.addWidget(self.eth_tbl, 2)
-
-        viewers = QHBoxLayout()
-        left_v = QVBoxLayout()
-        left_v.addWidget(QLabel("Reconstructed Document Text"))
-        self.eth_full_viewer = QTextEdit()
-        self.eth_full_viewer.setReadOnly(True)
-        left_v.addWidget(self.eth_full_viewer)
-        viewers.addLayout(left_v, 1)
-
-        right_v = QVBoxLayout()
-        right_v.addWidget(QLabel("Before / After Comparison (Inserted = Green, Deleted = Red)"))
-        self.eth_diff_viewer = QTextEdit()
-        self.eth_diff_viewer.setReadOnly(True)
-        right_v.addWidget(self.eth_diff_viewer)
-        viewers.addLayout(right_v, 1)
-        layout.addLayout(viewers, 2)
-
-        self._eth_events_cache: list[dict] = []
         return page
 
     # -------------------- PAGE 6: FORENSIC REPORTS --------------------
@@ -699,9 +613,9 @@ class ForensicsMainWindow(QMainWindow):
         hdr.addWidget(open_dir_btn)
         layout.addWidget(hdr_frame)
 
-        # Executive KPI Strip
-        kpi_grid = QGridLayout()
-        kpi_grid.setSpacing(10)
+        # Executive KPI Strip (adaptive 1x4 or 2x2 grid)
+        self._rep_kpi_grid = QGridLayout()
+        self._rep_kpi_grid.setSpacing(10)
 
         def _make_kpi_card(caption: str, initial: str, accent: str) -> tuple[QFrame, QLabel]:
             card = QFrame()
@@ -713,9 +627,10 @@ class ForensicsMainWindow(QMainWindow):
             vb.setContentsMargins(4, 2, 4, 2)
             vb.setSpacing(3)
             cap = QLabel(caption)
-            cap.setStyleSheet("font-size: 11px; color: #94A3B8; font-weight: 600; border: none;")
+            cap.setStyleSheet("font-size: 8.5pt; color: #94A3B8; font-weight: 600; border: none;")
             val = QLabel(initial)
-            val.setStyleSheet("font-size: 15px; color: #F8FAFC; font-weight: 700; border: none;")
+            val.setWordWrap(True)
+            val.setStyleSheet("font-size: 11pt; color: #F8FAFC; font-weight: 700; border: none;")
             vb.addWidget(cap)
             vb.addWidget(val)
             return card, val
@@ -724,11 +639,10 @@ class ForensicsMainWindow(QMainWindow):
         c2, self.rep_kpi_total = _make_kpi_card("TOTAL GENERATED", "0 Reports", "#3B82F6")
         c3, self.rep_kpi_health = _make_kpi_card("INTEGRITY & HEALTH", "IDLE", "#10B981")
         c4, self.rep_kpi_time = _make_kpi_card("LAST GENERATED (IST)", "-", "#F59E0B")
-        kpi_grid.addWidget(c1, 0, 0)
-        kpi_grid.addWidget(c2, 0, 1)
-        kpi_grid.addWidget(c3, 0, 2)
-        kpi_grid.addWidget(c4, 0, 3)
-        layout.addLayout(kpi_grid)
+        self._rep_kpi_cards = [c1, c2, c3, c4]
+        for idx, card in enumerate(self._rep_kpi_cards):
+            self._rep_kpi_grid.addWidget(card, 0, idx)
+        layout.addLayout(self._rep_kpi_grid)
 
         self.rep_status_lbl = QLabel("Status: Ready. Click 'Generate Consolidated Report' to compile a fresh dossier.")
         self.rep_status_lbl.setStyleSheet(
@@ -737,9 +651,11 @@ class ForensicsMainWindow(QMainWindow):
         )
         layout.addWidget(self.rep_status_lbl)
 
-        # Split Workspace: Archive Table (left) + Live Inspector/Preview (right)
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.setHandleWidth(6)
+        # Split Workspace: Archive Table + Live Inspector/Preview (adaptive orientation)
+        self._rep_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._rep_splitter.setChildrenCollapsible(False)
+        self._rep_splitter.setHandleWidth(6)
+        splitter = self._rep_splitter
 
         left_card = QFrame()
         left_card.setStyleSheet("QFrame { background-color: #14171D; border: 1px solid #262C38; border-radius: 8px; }")
@@ -769,7 +685,7 @@ class ForensicsMainWindow(QMainWindow):
         self.rep_copy_sha_btn.clicked.connect(self._copy_selected_report_sha)
         left_lay.addLayout(left_hdr)
 
-        self.rep_tbl = _make_table(["Report ID", "Generated IST", "Version", "Pages", "PDF Path", "SHA-256"])
+        self.rep_tbl = _make_table(["Report ID", "Generated IST", "Version", "Pages", "PDF Path", "SHA-256"], compact_cols={2, 3, 5})
         self.rep_tbl.itemSelectionChanged.connect(self._on_report_selected)
         left_lay.addWidget(self.rep_tbl)
         splitter.addWidget(left_card)
@@ -812,6 +728,8 @@ class ForensicsMainWindow(QMainWindow):
         right_lay.addWidget(self.rep_preview_view)
         splitter.addWidget(right_card)
 
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 1)
         splitter.setSizes([560, 620])
         layout.addWidget(splitter, 1)
 
@@ -827,7 +745,7 @@ class ForensicsMainWindow(QMainWindow):
         layout.addWidget(
             self._make_page_header(
                 "Settings — GDFO Global Digital Forensics & Observation",
-                "Configure watched folders, idle detection, Windows startup, and consent preferences",
+                "Configure idle detection, Windows startup, and data management",
             )
         )
 
@@ -837,15 +755,6 @@ class ForensicsMainWindow(QMainWindow):
             "padding: 7px 12px; color: #94A3B8; font-family: 'Consolas', monospace; font-size: 12px;"
         )
         layout.addWidget(self.set_db_lbl)
-
-        roots_row = QHBoxLayout()
-        roots_row.addWidget(QLabel("Watched Folders (comma-separated):"))
-        self.set_roots_edit = QLineEdit(", ".join(self.config.watched_roots))
-        roots_row.addWidget(self.set_roots_edit)
-        add_root_btn = QPushButton("Browse...")
-        add_root_btn.clicked.connect(self._browse_watch_root)
-        roots_row.addWidget(add_root_btn)
-        layout.addLayout(roots_row)
 
         idle_row = QHBoxLayout()
         idle_row.addWidget(QLabel("Idle Threshold (seconds):"))
@@ -860,49 +769,11 @@ class ForensicsMainWindow(QMainWindow):
         self.set_startup_chk.setChecked(WindowsStartupManager().is_startup_enabled())
         layout.addWidget(self.set_startup_chk)
 
-        self.set_auto_start_mon_chk = QCheckBox(
-            "Auto-start System-Wide Keyboard Count Monitoring on Launch (requires Keyboard Consent; counts only)"
-        )
-        self.set_auto_start_mon_chk.setChecked(self.config.auto_start_monitoring_on_launch)
-        layout.addWidget(self.set_auto_start_mon_chk)
-
-        self.set_content_consent_chk = QCheckBox(
-            "Allow Document Content Tracking (Watched Folders & Selected Apps Only)"
-        )
-        self.set_content_consent_chk.setChecked(self.config.content_tracking_consent_granted)
-        layout.addWidget(self.set_content_consent_chk)
-
-        apps_hdr = QLabel("Selected Apps for Content Tracking (all running & observed apps shown):")
-        apps_hdr.setStyleSheet("font-weight: bold; margin-top: 6px;")
-        layout.addWidget(apps_hdr)
-
-        filter_row = QHBoxLayout()
-        self.set_app_filter_edit = QLineEdit()
-        self.set_app_filter_edit.setPlaceholderText("Filter apps (e.g., notepad, code, brave)...")
-        self.set_app_filter_edit.textChanged.connect(self._filter_apps_list)
-        filter_row.addWidget(self.set_app_filter_edit)
-        refresh_apps_btn = QPushButton("Refresh Running Apps")
-        refresh_apps_btn.clicked.connect(self._populate_apps_list)
-        filter_row.addWidget(refresh_apps_btn)
-        layout.addLayout(filter_row)
-
-        self.set_apps_list = QListWidget()
-        self.set_apps_list.setMaximumHeight(180)
-        self._populate_apps_list()
-        layout.addWidget(self.set_apps_list)
-
-        add_app_row = QHBoxLayout()
-        self.set_custom_app_edit = QLineEdit()
-        self.set_custom_app_edit.setPlaceholderText("Add custom app executable (e.g., sublime_text.exe)")
-        add_app_row.addWidget(self.set_custom_app_edit)
-        add_app_btn = QPushButton("Add App")
-        add_app_btn.clicked.connect(self._add_content_tracking_app)
-        add_app_row.addWidget(add_app_btn)
-        layout.addLayout(add_app_row)
-
         note_lbl = QLabel(
-            "Privacy: Exact content is captured only from saved files in Watched Folders or "
-            "authorized editor streams when edited by Selected Apps. Passwords and .env/secret files are excluded."
+            "Privacy: Clicking START MONITORING enables full system-wide aggregate tracking "
+            "(keyboard counts, categories, shortcuts, hold duration, application activity, and "
+            "session timeline). Raw typed text, passwords, clipboard contents, and private "
+            "messages are NEVER captured globally."
         )
         note_lbl.setWordWrap(True)
         note_lbl.setStyleSheet("color: #9CA3AF;")
@@ -977,8 +848,9 @@ class ForensicsMainWindow(QMainWindow):
 
     # -------------------- ACTIONS --------------------
     def _start_monitoring(self) -> None:
-        self.config.keyboard_consent_granted = self.consent_chk.isChecked()
-        self.security.set_keyboard_consent(self.consent_chk.isChecked())
+        self.config.keyboard_consent_granted = True
+        self.config.global_keyboard_monitoring_enabled = True
+        self.security.set_keyboard_consent(True)
         self.config.content_tracking_consent_granted = False
         self.monitor.start_monitoring("GLOBAL")
         try:
@@ -1327,108 +1199,13 @@ class ForensicsMainWindow(QMainWindow):
         out_dir.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(out_dir)))
 
-    def _browse_watch_root(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Select Folder to Watch")
-        if folder:
-            existing = [r.strip() for r in self.set_roots_edit.text().split(",") if r.strip()]
-            if folder not in existing:
-                existing.append(folder)
-            self.set_roots_edit.setText(", ".join(existing))
-
-    def _discover_available_apps(self) -> list[str]:
-        """Collect selected, default, previously observed, and currently running Windows apps."""
-        candidates: list[str] = list(self.config.content_tracking_apps) + [
-            "Code.exe",
-            "Cursor.exe",
-            "Antigravity.exe",
-            "Notepad.exe",
-            "notepad++.exe",
-            "devenv.exe",
-            "WINWORD.EXE",
-            "obsidian.exe",
-        ]
-        try:
-            obs_rows = self.db.fetch_all(
-                "SELECT DISTINCT app_name FROM application_usage WHERE app_name IS NOT NULL AND app_name != ''"
-            )
-            candidates.extend(str(r["app_name"]) for r in obs_rows)
-        except Exception:
-            pass
-        try:
-            for proc in psutil.process_iter(["name"]):
-                pname = proc.info.get("name")
-                if pname:
-                    candidates.append(str(pname))
-        except Exception:
-            pass
-
-        excluded = {a.strip().lower() for a in (list(self.security.excluded_apps) + list(self.config.excluded_apps))}
-        seen: dict[str, str] = {}
-        for raw in candidates:
-            name = raw.strip()
-            low = name.lower()
-            if not name or low in excluded or low in seen:
-                continue
-            seen[low] = name
-        selected_low = {a.strip().lower() for a in self.config.content_tracking_apps}
-        return sorted(seen.values(), key=lambda x: (0 if x.lower() in selected_low else 1, x.lower()))
-
-    def _populate_apps_list(self) -> None:
-        checked_low = {a.strip().lower() for a in self.config.content_tracking_apps}
-        for i in range(self.set_apps_list.count()):
-            it = self.set_apps_list.item(i)
-            if it and it.checkState() == Qt.CheckState.Checked:
-                checked_low.add(it.text().strip().lower())
-        self.set_apps_list.clear()
-        for app in self._discover_available_apps():
-            item = QListWidgetItem(app)
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(
-                Qt.CheckState.Checked if app.lower() in checked_low else Qt.CheckState.Unchecked
-            )
-            self.set_apps_list.addItem(item)
-        if hasattr(self, "set_app_filter_edit"):
-            self._filter_apps_list(self.set_app_filter_edit.text())
-
-    def _filter_apps_list(self, query: str) -> None:
-        q = query.strip().lower()
-        for i in range(self.set_apps_list.count()):
-            item = self.set_apps_list.item(i)
-            if item is not None:
-                item.setHidden(bool(q) and q not in item.text().lower())
-
-    def _add_content_tracking_app(self) -> None:
-        name = self.set_custom_app_edit.text().strip()
-        if not name:
-            return
-        for i in range(self.set_apps_list.count()):
-            existing = self.set_apps_list.item(i)
-            if existing and existing.text().strip().lower() == name.lower():
-                existing.setCheckState(Qt.CheckState.Checked)
-                self.set_custom_app_edit.clear()
-                return
-        item = QListWidgetItem(name)
-        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-        item.setCheckState(Qt.CheckState.Checked)
-        self.set_apps_list.addItem(item)
-        self.set_custom_app_edit.clear()
-
     def _save_settings(self) -> None:
-        roots = [r.strip() for r in self.set_roots_edit.text().split(",") if r.strip()]
-        self.config.watched_roots = roots
         self.config.idle_threshold_seconds = self.set_idle_spin.value()
-        self.config.keyboard_consent_granted = self.consent_chk.isChecked()
-        self.config.auto_start_monitoring_on_launch = self.set_auto_start_mon_chk.isChecked()
-        selected_apps: list[str] = []
-        for i in range(self.set_apps_list.count()):
-            item = self.set_apps_list.item(i)
-            if item and item.checkState() == Qt.CheckState.Checked:
-                selected_apps.append(item.text().strip())
-        self.config.content_tracking_apps = selected_apps
+        self.config.watched_roots = []
+        self.config.content_tracking_apps = []
         self.config.content_tracking_consent_granted = False
-        resolved_roots = [Path(r).resolve() for r in roots]
-        self.text_recorder.authorized_roots = resolved_roots
-        self.monitor.text_recorder.authorized_roots = resolved_roots
+        self.text_recorder.authorized_roots = []
+        self.monitor.text_recorder.authorized_roots = []
         WindowsStartupManager().set_startup_enabled(self.set_startup_chk.isChecked())
         self.config.save(AppConfig.resolve_user_config_path())
         QMessageBox.information(self, "Settings Saved", "Configuration saved successfully.")
@@ -1515,9 +1292,14 @@ class ForensicsMainWindow(QMainWindow):
                 app_cnt_row = self.db.fetch_one("SELECT COUNT(*) AS c FROM application_usage")
                 file_cnt_row = self.db.fetch_one("SELECT COUNT(*) AS c FROM file_changes")
                 events = self.db.fetch_all("SELECT * FROM events ORDER BY utc_timestamp DESC LIMIT 30")
-                self.ov_sessions.setText(f"Sessions: {int(sess_cnt_row['c']) if sess_cnt_row else 0}")
+                db_sessions = int(sess_cnt_row["c"]) if sess_cnt_row else 0
+                shown_sessions = max(db_sessions, 1) if ctx is not None else db_sessions
+                db_apps = int(app_cnt_row["c"]) if app_cnt_row else 0
+                live_app_cnt = len(metrics.get("app_counts") or {}) if ctx is not None else 0
+                shown_apps = max(db_apps, live_app_cnt)
+                self.ov_sessions.setText(f"Sessions: {shown_sessions}")
                 self.ov_keys.setText(f"Total Key Presses: {(int(key_row['s']) if key_row else 0) + unflushed_keys}")
-                self.ov_apps.setText(f"App Intervals: {int(app_cnt_row['c']) if app_cnt_row else 0}")
+                self.ov_apps.setText(f"App Intervals: {shown_apps}")
                 self.ov_files.setText(f"File Events: {int(file_cnt_row['c']) if file_cnt_row else 0}")
                 _populate_table(
                     self.ov_events_tbl,
@@ -1657,8 +1439,12 @@ class ForensicsMainWindow(QMainWindow):
             logger.exception("Could not load database rows while refreshing application views")
             return
 
+        ctx = self.monitor.session_manager.current_session
+        self.start_btn.setEnabled(ctx is None)
+        self.stop_btn.setEnabled(ctx is not None)
         total_keys = sum(int(k["total_keys"]) for k in kb_rows)
-        self.ov_sessions.setText(f"Sessions: {len(sessions)}")
+        shown_sessions = max(len(sessions), 1) if ctx is not None else len(sessions)
+        self.ov_sessions.setText(f"Sessions: {shown_sessions}")
         self.ov_keys.setText(f"Total Key Presses: {total_keys}")
         self.ov_apps.setText(f"App Intervals: {len(app_rows)}")
         self.ov_files.setText(f"File Events: {len(file_rows)}")
@@ -1726,11 +1512,119 @@ class ForensicsMainWindow(QMainWindow):
             self.rep_kpi_version.setText("None")
             self.rep_kpi_time.setText("-")
 
+    def _toggle_sidebar(self) -> None:
+        self._sidebar_user_override = not self._sidebar_collapsed
+        self._apply_sidebar_mode(self._sidebar_user_override)
+
+    def _apply_sidebar_mode(self, collapsed: bool) -> None:
+        self._sidebar_collapsed = collapsed
+        if collapsed:
+            self.sidebar_frame.setMinimumWidth(64)
+            self.sidebar_frame.setMaximumWidth(64)
+            self.brand_lbl.setText("GF")
+            self.brand_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.brand_sub.setVisible(False)
+            self.sidebar_footer.setVisible(False)
+            for idx, short in enumerate(NAV_SHORT_LABELS):
+                item = self.nav_list.item(idx)
+                if item is not None:
+                    item.setText(short)
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    item.setToolTip(NAV_ITEMS[idx])
+        else:
+            target_w = 228 if self.width() >= BP_MEDIUM else 196
+            self.sidebar_frame.setMinimumWidth(min(180, target_w))
+            self.sidebar_frame.setMaximumWidth(240)
+            self.brand_lbl.setText("GDFO // FORENSICS")
+            self.brand_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            self.brand_sub.setVisible(True)
+            self.sidebar_footer.setVisible(True)
+            for idx, full in enumerate(NAV_ITEMS):
+                item = self.nav_list.item(idx)
+                if item is not None:
+                    item.setText(full)
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                    item.setToolTip(full)
+
+    def _reflow_grid(self, grid: QGridLayout, widgets: list[QWidget], cols: int) -> None:
+        while grid.count() > 0:
+            grid.takeAt(0)
+        for idx, w in enumerate(widgets):
+            grid.addWidget(w, idx // cols, idx % cols)
+
+    def _apply_responsive_layout(self, width: int) -> None:
+        if width < BP_COMPACT:
+            bp = "compact"
+        elif width < BP_MEDIUM:
+            bp = "medium"
+        else:
+            bp = "wide"
+
+        # Adaptive Reports splitter orientation (independent threshold)
+        desired_orient = (
+            Qt.Orientation.Vertical if width < BP_SPLITTER_VERTICAL else Qt.Orientation.Horizontal
+        )
+        if self._rep_splitter.orientation() != desired_orient:
+            self._rep_splitter.setOrientation(desired_orient)
+            if desired_orient == Qt.Orientation.Horizontal:
+                self._rep_splitter.setSizes([max(360, width // 2 - 120), max(360, width // 2 - 120)])
+            else:
+                self._rep_splitter.setSizes([280, 320])
+
+        if bp == self._current_breakpoint:
+            return
+        self._current_breakpoint = bp
+
+        if self._sidebar_user_override is None:
+            self._apply_sidebar_mode(bp == "compact")
+        else:
+            self._apply_sidebar_mode(self._sidebar_user_override)
+
+        ov_cols = 2 if bp == "compact" else (3 if bp == "medium" else 5)
+        self._reflow_grid(self._ov_cards_grid, self._ov_cards, ov_cols)
+
+        rep_cols = 2 if bp == "compact" else 4
+        self._reflow_grid(self._rep_kpi_grid, self._rep_kpi_cards, rep_cols)
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._apply_responsive_layout(event.size().width())
+
+    def _restore_window_geometry(self) -> None:
+        screen = QGuiApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else None
+        settings = QSettings("GDFO", "ForensicsMainWindow")
+        saved_geo = settings.value("geometry")
+        if saved_geo is not None and self.restoreGeometry(saved_geo):
+            if avail is not None and not avail.intersects(self.geometry()):
+                self.resize(min(1360, avail.width()), min(860, avail.height()))
+                self.move(avail.center() - self.rect().center())
+            return
+        if avail is not None:
+            w = max(900, min(1440, int(avail.width() * 0.85)))
+            h = max(600, min(920, int(avail.height() * 0.85)))
+            self.resize(w, h)
+            self.move(
+                avail.x() + (avail.width() - w) // 2,
+                avail.y() + (avail.height() - h) // 2,
+            )
+        else:
+            self.resize(1360, 860)
+
+    def _save_window_geometry(self) -> None:
+        try:
+            settings = QSettings("GDFO", "ForensicsMainWindow")
+            settings.setValue("geometry", self.saveGeometry())
+        except Exception:
+            logger.debug("Could not persist window geometry", exc_info=True)
+
     def _quit_application(self) -> None:
         self._quitting = True
+        self._save_window_geometry()
         self.close()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        self._save_window_geometry()
         if not self._quitting and self.monitor.session_manager.current_session is not None:
             self.hide()
             event.ignore()

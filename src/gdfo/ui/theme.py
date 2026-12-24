@@ -5,7 +5,7 @@ QMainWindow, QWidget {
     background-color: #0F1115;
     color: #E2E8F0;
     font-family: "Segoe UI", sans-serif;
-    font-size: 13px;
+    font-size: 9.75pt;
 }
 QListWidget#SidebarNav {
     background-color: #14171D;
@@ -50,9 +50,9 @@ QPushButton:pressed {
     background-color: #171B24;
 }
 QPushButton:disabled {
-    background-color: #14171D;
-    color: #475569;
-    border-color: #1E242E;
+    background-color: #334155;
+    color: #94A3B8;
+    border: 1px solid #475569;
 }
 QPushButton#CrimsonBtn, QPushButton#PrimaryBtn {
     background-color: #991B1B;
@@ -63,6 +63,11 @@ QPushButton#CrimsonBtn, QPushButton#PrimaryBtn {
 QPushButton#CrimsonBtn:hover, QPushButton#PrimaryBtn:hover {
     background-color: #B91C1C;
     border-color: #EF4444;
+}
+QPushButton#CrimsonBtn:disabled, QPushButton#PrimaryBtn:disabled {
+    background-color: #334155;
+    color: #94A3B8;
+    border: 1px solid #475569;
 }
 QTableWidget {
     background-color: #12151B;
@@ -154,7 +159,7 @@ QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
     width: 0px;
 }
 QLabel#SectionTitle {
-    font-size: 18px;
+    font-size: 13.5pt;
     font-weight: 700;
     color: #F8FAFC;
 }

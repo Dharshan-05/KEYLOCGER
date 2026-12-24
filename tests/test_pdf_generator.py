@@ -186,3 +186,135 @@ def test_external_keylogger_log_linked_in_report(tmp_path):
     cfg = AppConfig.load("config/default_config.json")
     assert cfg.external_keylogger_log_path is None
     db.close()
+
+
+def test_reconstruct_typed_text_and_report_outputs(tmp_path):
+    import json
+    from gdfo.reporting.external_log_reader import _reconstruct_typed_text
+
+    raw = (
+        "helx [BACKSPACE] lo [TAB] world [cntrl+C]  [fn+F1] [LEFT] "
+        "[ENTER] [BACKSPACE] a [SPACE] b"
+    )
+    assert _reconstruct_typed_text(raw) == "hello    world[cntrl+C][fn+F1][LEFT]\na b"
+
+    legacy = "Key.ctrl_lhiKey.spaceKey.f2Key.leftKey.shift_lxyKey.backspace"
+    assert _reconstruct_typed_text(legacy) == "hi [FN+F2][LEFT]x"
+
+    ext_log = tmp_path / "recon_log.txt"
+    ext_log.write_text("typx [BACKSPACE] o [cntrl+V] \nline2", encoding="utf-8")
+
+    db = ForensicsDatabase(tmp_path / "recon_pdf.db")
+    result = ConsolidatedPDFGenerator(db).generate_report(
+        output_dir=tmp_path / "reports",
+        external_log_path=ext_log,
+    )
+    assert result.pdf_path.exists()
+    md_text = result.markdown_path.read_text(encoding="utf-8")
+    txt_text = result.txt_path.read_text(encoding="utf-8")
+    json_data = json.loads(result.json_path.read_text(encoding="utf-8"))
+
+    expected_recon = "typo[cntrl+V]\nline2"
+    assert json_data["external_keylogger_log"]["reconstructed_text"] == expected_recon
+    assert "### Reconstructed Typed Text (Backspaces Applied)" in md_text
+    assert expected_recon in md_text
+    assert "Reconstructed Typed Text (Backspaces Applied):" in txt_text
+    assert expected_recon in txt_text
+    db.close()
+
+
+def test_numpad_vk_mapping_and_long_line_chunking(tmp_path):
+    from gdfo.keypen import _vk_to_char
+    from gdfo.reporting.external_log_reader import _reconstruct_typed_text, load_external_keylogger_log
+    from gdfo.reporting.pdf_generator import _chunk_text_for_pdf
+
+    for idx in range(10):
+        assert _vk_to_char(96 + idx, None) == str(idx)
+    assert _vk_to_char(106, None) == "*"
+    assert _vk_to_char(107, None) == "+"
+    assert _vk_to_char(108, None) == ","
+    assert _vk_to_char(109, None) == "-"
+    assert _vk_to_char(110, None) == "."
+    assert _vk_to_char(111, None) == "/"
+    assert _vk_to_char(97, "a") == "a"
+    assert _vk_to_char(255, None) is None
+
+    raw_numpad = "<105><102><104><104><100><102><101> <105><100><107><97><110><96>"
+    assert _reconstruct_typed_text(raw_numpad) == "9688465 94+1.0"
+
+    long_line = ("word " * 450).strip()  # > 2200 chars
+    chunks = _chunk_text_for_pdf(long_line, max_chars=800)
+    assert len(chunks) >= 3
+    assert all(len(c) <= 800 for c in chunks)
+
+    ext_log = tmp_path / "long_numpad.txt"
+    ext_log.write_text(f"{raw_numpad}\n{long_line}\n", encoding="utf-8")
+    summary = load_external_keylogger_log(ext_log)
+    assert summary is not None
+    assert summary.preview_lines[0] == raw_numpad
+    assert summary.reconstructed_text.startswith("9688465 94+1.0\n")
+
+    db = ForensicsDatabase(tmp_path / "long_pdf.db")
+    result = ConsolidatedPDFGenerator(db).generate_report(
+        output_dir=tmp_path / "reports",
+        external_log_path=ext_log,
+    )
+    assert result.pdf_path.exists()
+    assert result.pdf_path.stat().st_size > 0
+    db.close()
+
+
+def test_default_config_is_clean_and_save_settings_uses_user_config(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+    from PySide6.QtWidgets import QApplication
+    import gdfo.ui.main_window as mw
+    from gdfo.core.config import AppConfig
+
+    default_path = Path("config/default_config.json")
+    before_bytes = default_path.read_bytes()
+    raw_default = json.loads(before_bytes.decode("utf-8"))
+    assert raw_default["reporting"]["external_keylogger_log_path"] is None
+    assert raw_default["watched_roots"] == []
+    assert raw_default["content_tracking"]["consent_granted"] is False
+    assert raw_default["content_tracking"]["selected_apps"] == []
+    assert raw_default["keyboard_analytics"]["consent_granted"] is True
+    assert raw_default["keyboard_analytics"]["global_monitoring_enabled"] is True
+    assert raw_default["keyboard_analytics"]["auto_start_on_launch"] is False
+    assert "D:\\KEYLOCGER" not in before_bytes.decode("utf-8")
+
+    # resolve_user_config_path() must never target config/default_config.json
+    resolved = AppConfig.resolve_user_config_path().resolve()
+    assert resolved != default_path.resolve()
+
+    # _save_settings() writes to user config path and leaves default_config.json untouched
+    user_cfg_path = tmp_path / "user_config.json"
+    monkeypatch.setattr(AppConfig, "resolve_user_config_path", staticmethod(lambda: user_cfg_path))
+    monkeypatch.setattr(mw.QMessageBox, "information", staticmethod(lambda *a, **kw: None))
+    monkeypatch.setattr(mw.WindowsStartupManager, "set_startup_enabled", lambda self, enabled: None)
+
+    app = QApplication.instance() or QApplication([])
+    db = ForensicsDatabase(tmp_path / "cfg_test.db")
+    cfg = AppConfig(database_path=str(tmp_path / "cfg_test.db"))
+    win = mw.ForensicsMainWindow(cfg, db)
+    try:
+        win.set_idle_spin.setValue(420)
+        win._save_settings()
+    finally:
+        win.close()
+        db.close()
+
+    assert user_cfg_path.exists()
+    assert default_path.read_bytes() == before_bytes
+    saved = json.loads(user_cfg_path.read_text(encoding="utf-8"))
+    assert saved["idle_threshold_seconds"] == 420
+    assert saved["keyboard_analytics"]["auto_start_on_launch"] is False
+    assert saved["watched_roots"] == []
+    assert saved["content_tracking"]["consent_granted"] is False
+    assert saved["content_tracking"]["selected_apps"] == []
+
+    # AppConfig.load() overlays user config onto bundled defaults
+    merged = AppConfig.load()
+    assert merged.idle_threshold_seconds == 420
+    assert merged.auto_start_monitoring_on_launch is False
+    assert merged.external_keylogger_log_path is None

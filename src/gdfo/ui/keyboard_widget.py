@@ -36,6 +36,8 @@ class FullKeyboardWidget(QWidget):
     keySelected = Signal(str)
 
     UNIT_PX = 46
+    MIN_UNIT_PX = 28
+    MAX_UNIT_PX = 56
     PAD_PX = 10
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -47,6 +49,7 @@ class FullKeyboardWidget(QWidget):
         self._buttons: dict[str, QPushButton] = {}
         self._specs: list[KeySpec] = []
         self._counts: dict[str, int] = {}
+        self._unit_px: int = self.UNIT_PX
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -97,13 +100,25 @@ class FullKeyboardWidget(QWidget):
             self._fn_detectable = detectable
             self.update_counts(self._counts)
 
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        avail_w = max(self.scroll.viewport().width(), self.width() - 4)
+        usable = avail_w - (self.PAD_PX * 2) - 4
+        if usable <= 0:
+            return
+        computed = int(usable / 23.0)
+        clamped = max(self.MIN_UNIT_PX, min(self.MAX_UNIT_PX, computed))
+        if abs(clamped - self._unit_px) >= 2:
+            self._unit_px = clamped
+            self._rebuild_keys()
+
     def _rebuild_keys(self) -> None:
         for btn in self._buttons.values():
             btn.deleteLater()
         self._buttons.clear()
         self._specs = build_windows_keyboard_layout(iso_105=self._iso_105)
 
-        u = self.UNIT_PX
+        u = self._unit_px
         pad = self.PAD_PX
         total_w = int(23.0 * u + pad * 2)
         total_h = int(6.35 * u + pad * 2)
@@ -150,6 +165,7 @@ class FullKeyboardWidget(QWidget):
                 bg, border, fg = heat_color_for_count(cnt, max_c)
             if spec.key_id == self._selected_key_id:
                 border = "#FBBF24"
+            font_px = max(7, min(11, int(self._unit_px * 0.2)))
             btn.setStyleSheet(
-                f"QPushButton {{ background-color: {bg}; border: 1.5px solid {border}; border-radius: 4px; color: {fg}; font-size: 9px; font-weight: 600; padding: 1px; }}"
+                f"QPushButton {{ background-color: {bg}; border: 1.5px solid {border}; border-radius: 4px; color: {fg}; font-size: {font_px}px; font-weight: 600; padding: 1px; }}"
             )

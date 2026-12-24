@@ -157,11 +157,97 @@ def test_settings_discovers_all_running_and_observed_apps(tmp_path: Path) -> Non
     cfg = AppConfig(database_path=str(tmp_path / "ui.db"), watched_roots=[str(tmp_path)])
     win = ForensicsMainWindow(cfg, db)
     try:
-        discovered = win._discover_available_apps()
-        low = {a.lower() for a in discovered}
-        assert "brave.exe" in low
-        assert "notepad.exe" in low
-        assert "1password.exe" not in low
-        assert win.set_apps_list.count() >= len(discovered)
+        # Content-tracking UI controls must no longer exist on the Settings page
+        for removed_attr in (
+            "set_roots_edit",
+            "set_content_consent_chk",
+            "set_app_filter_edit",
+            "set_apps_list",
+            "set_custom_app_edit",
+        ):
+            assert not hasattr(win, removed_attr), f"{removed_attr} should be removed"
+        for removed_method in (
+            "_browse_watch_root",
+            "_discover_available_apps",
+            "_populate_apps_list",
+            "_filter_apps_list",
+            "_add_content_tracking_app",
+            "_confirm_content_tracking",
+            "_on_content_consent_toggled",
+        ):
+            assert not hasattr(win, removed_method), f"{removed_method} should be removed"
+        # Remaining Settings controls for idle detection, startup, and DB management
+        assert hasattr(win, "set_db_lbl")
+        assert hasattr(win, "set_idle_spin")
+        assert hasattr(win, "set_startup_chk")
+        assert not hasattr(win, "set_auto_start_mon_chk")
+        assert not hasattr(win, "consent_chk")
+        assert not hasattr(win, "_on_consent_toggled")
     finally:
         win.close()
+
+
+def test_app_starts_idle_and_start_monitoring_enables_full_tracking(tmp_path: Path, monkeypatch) -> None:
+    from PySide6.QtWidgets import QApplication, QScrollArea
+    import gdfo.ui.main_window as mw
+
+    scheduled: list[tuple[int, object]] = []
+    monkeypatch.setattr(
+        mw.QTimer,
+        "singleShot",
+        staticmethod(lambda ms, fn: scheduled.append((ms, fn))),
+    )
+
+    missing_user_cfg = tmp_path / "nonexistent_user_config.json"
+    monkeypatch.setattr(AppConfig, "resolve_user_config_path", staticmethod(lambda: missing_user_cfg))
+
+    clean_cfg = AppConfig.load(None)
+    assert clean_cfg.auto_start_monitoring_on_launch is False
+    assert clean_cfg.keyboard_consent_granted is True
+    assert clean_cfg.global_keyboard_monitoring_enabled is True
+    assert clean_cfg.content_tracking_consent_granted is False
+    assert clean_cfg.content_tracking_apps == []
+    assert clean_cfg.watched_roots == []
+    assert clean_cfg.external_keylogger_log_path is None
+
+    app = QApplication.instance() or QApplication([])
+    db = ForensicsDatabase(tmp_path / "idle_start.db")
+    clean_cfg.database_path = str(tmp_path / "idle_start.db")
+    win = mw.ForensicsMainWindow(clean_cfg, db)
+    try:
+        # Must NOT auto-start on launch
+        assert scheduled == []
+        assert win.monitor.session_manager.current_session is None
+        assert win.start_btn.isEnabled() is True
+        assert win.stop_btn.isEnabled() is False
+        assert "IDLE" in win.session_status_lbl.text()
+
+        # Every stack page is wrapped in a QScrollArea for responsive layout
+        assert win.stack.count() == 8
+        for idx in range(win.stack.count()):
+            assert isinstance(win.stack.widget(idx), QScrollArea)
+            assert win.stack.widget(idx).widgetResizable() is True
+
+        # Clicking START MONITORING enables consent + global monitoring and starts session
+        keypen_started = []
+        monkeypatch.setattr(win, "_start_keypen_script", lambda: keypen_started.append(True))
+        monkeypatch.setattr(win.monitor.keyboard, "start", lambda: (True, "ok"))
+        win.config.keyboard_consent_granted = False
+        win.config.global_keyboard_monitoring_enabled = False
+        win.security.set_keyboard_consent(False)
+
+        win._start_monitoring()
+        assert win.config.keyboard_consent_granted is True
+        assert win.config.global_keyboard_monitoring_enabled is True
+        assert win.security.has_keyboard_consent() is True
+        assert win.config.content_tracking_consent_granted is False
+        assert win.monitor.session_manager.current_session is not None
+        assert win.start_btn.isEnabled() is False
+        assert win.stop_btn.isEnabled() is True
+        assert keypen_started == [True]
+        # Overview shows at least 1 session while active
+        assert win.ov_sessions.text() != "Sessions: 0"
+    finally:
+        win._stop_monitoring()
+        win.close()
+        db.close()

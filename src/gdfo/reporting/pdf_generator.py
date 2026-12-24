@@ -332,6 +332,28 @@ def _build_keyboard_heatmap_drawing(heatmap_totals: dict[str, int]) -> Drawing:
     return drawing
 
 
+def _chunk_text_for_pdf(text: str, max_chars: int = 800) -> list[str]:
+    """Split long text into ~max_chars chunks at newline or space boundaries for PDF pagination."""
+    if not text:
+        return []
+    chunks: list[str] = []
+    remaining = text
+    while len(remaining) > max_chars:
+        window = remaining[:max_chars]
+        split_at = window.rfind("\n")
+        if split_at <= 0:
+            split_at = window.rfind(" ")
+        if split_at <= 0:
+            chunks.append(remaining[:max_chars])
+            remaining = remaining[max_chars:]
+        else:
+            chunks.append(remaining[:split_at])
+            remaining = remaining[split_at + 1 :]
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
 class ConsolidatedPDFGenerator:
     """Generates ONE complete consolidated 14-section PDF, Markdown, and TXT forensic report."""
 
@@ -472,11 +494,13 @@ class ConsolidatedPDFGenerator:
         def _esc(val: Any) -> str:
             return str(val).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-        def _styled_table(rows: list[list[str]], col_widths: list[float] | None = None) -> Table:
+        def _styled_table(rows: list[list[Any]], col_widths: list[float] | None = None) -> Table:
             wrapped_rows: list[list[Any]] = []
             for r_idx, row in enumerate(rows):
                 st = cell_hdr_style if r_idx == 0 else cell_style
-                wrapped_rows.append([Paragraph(_esc(c), st) for c in row])
+                wrapped_rows.append(
+                    [c if isinstance(c, Paragraph) else Paragraph(_esc(c), st) for c in row]
+                )
             tbl = Table(wrapped_rows, colWidths=col_widths, repeatRows=1)
             tbl.setStyle(
                 TableStyle(
@@ -858,11 +882,49 @@ class ConsolidatedPDFGenerator:
             if ext_log.special_key_counts:
                 top_tokens = ", ".join(f"{k}={v}" for k, v in list(ext_log.special_key_counts.items())[:12])
                 story.append(Paragraph(f"Special Key Tokens: {_esc(top_tokens)}", body_style))
+            if ext_log.reconstructed_text:
+                story.append(Paragraph("<b>Reconstructed Typed Text (Backspaces Applied):</b>", body_style))
+                recon_chunks = _chunk_text_for_pdf(ext_log.reconstructed_text, max_chars=800)
+                recon_rows: list[list[Any]] = []
+                for chunk in recon_chunks:
+                    recon_html = (
+                        _esc(chunk)
+                        .replace("\n", "<br/>")
+                        .replace("    ", "&#160;&#160;&#160;&#160;")
+                    )
+                    recon_rows.append([Paragraph(recon_html, body_style)])
+                recon_tbl = Table(recon_rows, colWidths=[493])
+                recon_tbl.setStyle(
+                    TableStyle(
+                        [
+                            ("BACKGROUND", (0, 0), (-1, -1), LIGHT_BG),
+                            ("GRID", (0, 0), (-1, -1), 0.4, BORDER_GRAY),
+                            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                            ("TOPPADDING", (0, 0), (-1, -1), 4),
+                            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                            ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+                        ]
+                    )
+                )
+                story.append(recon_tbl)
+                story.append(Spacer(1, 8))
             if ext_log.preview_lines:
-                ext_tbl_rows = [["Line #", "External Keylogger Log Content"]]
-                for idx, ln in enumerate(ext_log.preview_lines[:15], start=1):
-                    ext_tbl_rows.append([str(idx), ln])
-                story.append(_styled_table(ext_tbl_rows, [45, 448]))
+                ext_tbl_rows: list[list[Any]] = [["Line #", "External Keylogger Log Content"]]
+                for idx, ln in enumerate(ext_log.preview_lines, start=1):
+                    chunks = _chunk_text_for_pdf(ln, max_chars=800) or [""]
+                    for c_idx, chunk in enumerate(chunks):
+                        if c_idx == 0:
+                            row_lbl = str(idx)
+                        elif c_idx == 1:
+                            row_lbl = f"{idx} (cont.)"
+                        else:
+                            row_lbl = f"{idx} (cont. {c_idx})"
+                        ext_tbl_rows.append([
+                            Paragraph(_esc(row_lbl), cell_style),
+                            Paragraph(_esc(chunk), body_style),
+                        ])
+                story.append(_styled_table(ext_tbl_rows, [58, 435]))
                 story.append(Spacer(1, 8))
 
         recon_res = validate_reconciliation(
@@ -1224,6 +1286,11 @@ class ConsolidatedPDFGenerator:
                             or ["| (none) | 0 |"]
                         ),
                         "",
+                        "### Reconstructed Typed Text (Backspaces Applied)",
+                        "```text",
+                        ext_log.reconstructed_text or "(empty or unavailable)",
+                        "```",
+                        "",
                         "### Log Preview",
                         "```text",
                         *(ext_log.preview_lines or ["(empty or unavailable)"]),
@@ -1334,6 +1401,9 @@ class ConsolidatedPDFGenerator:
                         f"SHA-256: {ext_log.sha256 or '-'} | Modified (UTC): {ext_log.modified_utc or '-'}",
                         "Special Key Tokens: "
                         + (", ".join(f"{k}={v}" for k, v in ext_log.special_key_counts.items()) or "(none)"),
+                        "Reconstructed Typed Text (Backspaces Applied):",
+                        ext_log.reconstructed_text or "(empty or unavailable)",
+                        "",
                         *(ext_log.preview_lines or ["(empty or unavailable)"]),
                     ]
                     if ext_log is not None

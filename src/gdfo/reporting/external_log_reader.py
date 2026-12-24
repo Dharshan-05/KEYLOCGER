@@ -30,6 +30,95 @@ _MARKER_TOKEN_RE = re.compile(
 )
 
 
+_RECON_TOKEN_RE = re.compile(
+    rf"\[([A-Za-z0-9_+.-]+)\]|Key\.({_PYNPUT_KEY_NAMES}|[a-z0-9_]+?(?=Key\.|[^a-z0-9_]|$))|<(\d+)>"
+)
+
+_NUMPAD_VK_OP_MAP = {
+    106: "*",
+    107: "+",
+    108: ",",
+    109: "-",
+    110: ".",
+    111: "/",
+}
+
+_TRANSPARENT_LEGACY_KEYS = frozenset(
+    {"ctrl_l", "ctrl_r", "shift", "shift_l", "shift_r", "caps_lock"}
+)
+
+
+def _reconstruct_typed_text(raw_text: str) -> str:
+    """Replay keystrokes and special tokens into readable reconstructed typed text."""
+    raw_text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    out: list[str] = []
+    pos = 0
+
+    for m in _RECON_TOKEN_RE.finditer(raw_text):
+        if m.start() > pos:
+            out.extend(raw_text[pos : m.start()])
+
+        bracket_tok = m.group(1)
+        legacy_key = m.group(2)
+        vk_str = m.group(3)
+
+        if bracket_tok is not None:
+            # Strip artificial leading/trailing space padding added by keypen.py
+            if m.start() > pos and raw_text[m.start() - 1] == " " and out and out[-1] == " ":
+                out.pop()
+            next_pos = m.end()
+            if next_pos < len(raw_text) and raw_text[next_pos] == " ":
+                next_pos += 1
+            pos = next_pos
+
+            upper = bracket_tok.upper()
+            if upper == "BACKSPACE":
+                if out and out[-1] != "\n":
+                    out.pop()
+            elif upper == "ENTER":
+                out.append("\n")
+            elif upper == "TAB":
+                out.append("    ")
+            elif upper == "SPACE":
+                out.append(" ")
+            elif upper.startswith("CNTRL+") or upper.startswith("FN+"):
+                out.append(f"[{bracket_tok}]")
+            else:
+                out.append(f"[{upper}]")
+        elif vk_str is not None:
+            pos = m.end()
+            vk = int(vk_str)
+            if 96 <= vk <= 105:
+                out.append(str(vk - 96))
+            elif vk in _NUMPAD_VK_OP_MAP:
+                out.append(_NUMPAD_VK_OP_MAP[vk])
+            else:
+                out.append(f"<{vk_str}>")
+        else:
+            pos = m.end()
+            kname = (legacy_key or "").lower()
+            if kname == "backspace":
+                if out and out[-1] != "\n":
+                    out.pop()
+            elif kname == "enter":
+                out.append("\n")
+            elif kname == "tab":
+                out.append("    ")
+            elif kname == "space":
+                out.append(" ")
+            elif kname in _TRANSPARENT_LEGACY_KEYS:
+                continue
+            elif re.fullmatch(r"f(?:20|1[0-9]|[1-9])", kname):
+                out.append(f"[FN+{kname.upper()}]")
+            else:
+                out.append(f"[{kname.upper()}]")
+
+    if pos < len(raw_text):
+        out.extend(raw_text[pos:])
+
+    return "".join(out)
+
+
 @dataclass(slots=True)
 class ExternalKeyloggerLogSummary:
     """Structured summary of an external raw keylogger log file."""
@@ -44,6 +133,7 @@ class ExternalKeyloggerLogSummary:
     char_count: int = 0
     special_key_counts: dict[str, int] = field(default_factory=dict)
     preview_lines: list[str] = field(default_factory=list)
+    reconstructed_text: str = ""
     error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -59,14 +149,15 @@ class ExternalKeyloggerLogSummary:
             "char_count": self.char_count,
             "special_key_counts": dict(self.special_key_counts),
             "preview_lines": list(self.preview_lines),
+            "reconstructed_text": self.reconstructed_text,
             "error": self.error,
         }
 
 
 def load_external_keylogger_log(
     log_path: Path | str | None,
-    max_preview_lines: int = 20,
-    max_line_chars: int = 160,
+    max_preview_lines: int = 500,
+    max_line_chars: int = 50000,
 ) -> ExternalKeyloggerLogSummary | None:
     """Read and summarize an external keylogger log file without failing on missing files."""
     if log_path is None or not str(log_path).strip():
@@ -118,11 +209,13 @@ def load_external_keylogger_log(
 
     if findings:
         preview_lines = ["[REDACTED: Potential secret/token detected in external log]"]
+        reconstructed_text = "[REDACTED: Potential secret/token detected in external log]"
     else:
         preview_lines = [
-            (ln[:max_line_chars] + "...") if len(ln) > max_line_chars else ln
+            ln[:max_line_chars] if len(ln) > max_line_chars else ln
             for ln in raw_lines[:max_preview_lines]
         ]
+        reconstructed_text = _reconstruct_typed_text(text)
 
     return ExternalKeyloggerLogSummary(
         file_path=str(path),
@@ -135,4 +228,5 @@ def load_external_keylogger_log(
         char_count=len(text),
         special_key_counts=special_counts,
         preview_lines=preview_lines,
+        reconstructed_text=reconstructed_text,
     )

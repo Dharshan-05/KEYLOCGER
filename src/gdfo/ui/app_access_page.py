@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -144,6 +145,7 @@ class ApplicationAccessManagerPage(QWidget):
 
         layout = QVBoxLayout(self)
         title = QLabel("Application Access Manager — Explicit Per-App Authorization")
+        title.setWordWrap(True)
         title.setStyleSheet("font-size: 16px; font-weight: bold;")
         layout.addWidget(title)
 
@@ -151,45 +153,58 @@ class ApplicationAccessManagerPage(QWidget):
             "Discover installed and running Windows apps, verify executable identity, and "
             "explicitly authorize or revoke individual monitoring capabilities."
         )
+        sub.setWordWrap(True)
         sub.setStyleSheet("color: #9CA3AF;")
         layout.addWidget(sub)
 
-        ctrl_row = QHBoxLayout()
+        ctrl_vbox = QVBoxLayout()
+        ctrl_vbox.setSpacing(6)
+
+        search_row = QHBoxLayout()
+        search_row.setSpacing(8)
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Search by application or executable name...")
         self.search_edit.textChanged.connect(self.refresh_cards)
-        ctrl_row.addWidget(self.search_edit)
+        search_row.addWidget(self.search_edit, 3)
 
         self.filter_combo = QComboBox()
         self.filter_combo.addItems(["All", "Running", "Authorized", "Paused", "Revoked", "Discovered"])
         self.filter_combo.currentIndexChanged.connect(self.refresh_cards)
-        ctrl_row.addWidget(self.filter_combo)
+        search_row.addWidget(self.filter_combo, 1)
+        ctrl_vbox.addLayout(search_row)
 
+        action_row = QHBoxLayout()
+        action_row.setSpacing(8)
         self.refresh_btn = QPushButton("Refresh Apps")
         self.refresh_btn.setObjectName("PrimaryBtn")
         self.refresh_btn.clicked.connect(self._discover_and_refresh)
-        ctrl_row.addWidget(self.refresh_btn)
+        action_row.addWidget(self.refresh_btn)
 
         browse_btn = QPushButton("Browse Executable...")
         browse_btn.clicked.connect(self._browse_executable)
-        ctrl_row.addWidget(browse_btn)
+        action_row.addWidget(browse_btn)
 
         track_all_btn = QPushButton("Track All Applications")
         track_all_btn.setObjectName("PrimaryBtn")
         track_all_btn.clicked.connect(self._authorize_all_apps)
-        ctrl_row.addWidget(track_all_btn)
+        action_row.addWidget(track_all_btn)
 
         revoke_all_btn = QPushButton("Revoke All")
         revoke_all_btn.clicked.connect(self._revoke_all_apps)
-        ctrl_row.addWidget(revoke_all_btn)
-        layout.addLayout(ctrl_row)
+        action_row.addWidget(revoke_all_btn)
+        action_row.addStretch(1)
+        ctrl_vbox.addLayout(action_row)
+        layout.addLayout(ctrl_vbox)
 
         self.summary_lbl = QLabel("Discovered: 0 | Authorized: 0 | Running: 0")
+        self.summary_lbl.setWordWrap(True)
         self.summary_lbl.setStyleSheet("color: #CBD5E1; font-weight: bold;")
         layout.addWidget(self.summary_lbl)
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.cards_container = QWidget()
         self.cards_layout = QVBoxLayout(self.cards_container)
         self.cards_layout.setSpacing(8)
@@ -287,6 +302,7 @@ class ApplicationAccessManagerPage(QWidget):
 
     def _build_card(self, app: dict[str, Any]) -> QFrame:
         card = QFrame()
+        card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         card.setStyleSheet("QFrame { background-color: #14171D; border: 1px solid #2A313D; border-radius: 6px; padding: 8px; }")
         v = QVBoxLayout(card)
         v.setSpacing(6)
@@ -300,6 +316,7 @@ class ApplicationAccessManagerPage(QWidget):
         top.addWidget(icon_lbl)
 
         name_lbl = QLabel(f"{app['application_name']}  ({app['executable_name']})")
+        name_lbl.setWordWrap(True)
         name_lbl.setStyleSheet("font-weight: bold; font-size: 13px; color: #FFFFFF; border: none;")
         top.addWidget(name_lbl)
 
@@ -343,27 +360,28 @@ class ApplicationAccessManagerPage(QWidget):
         v.addWidget(caps_lbl)
 
         actions = QHBoxLayout()
-        auth_btn = QPushButton("Authorize / Edit Permissions")
+        actions.setSpacing(6)
+        auth_btn = QPushButton("Authorize / Edit")
         auth_btn.setObjectName("PrimaryBtn")
         auth_btn.clicked.connect(lambda _=False, aid=app["application_id"]: self._open_auth_dialog(aid))
         actions.addWidget(auth_btn)
 
-        rev_btn = QPushButton("Revoke Access")
+        rev_btn = QPushButton("Revoke")
         rev_btn.clicked.connect(lambda _=False, aid=app["application_id"]: self._revoke_app(aid))
         actions.addWidget(rev_btn)
 
-        det_btn = QPushButton("Open Details")
+        det_btn = QPushButton("Details")
         det_btn.clicked.connect(lambda _=False, aid=app["application_id"]: self._open_details(aid))
         actions.addWidget(det_btn)
 
-        hist_btn = QPushButton("View Forensic History")
+        hist_btn = QPushButton("History")
         hist_btn.clicked.connect(lambda _=False, exe=app["executable_name"]: self._view_history(exe))
         actions.addWidget(hist_btn)
 
         rem_btn = QPushButton("Remove")
         rem_btn.clicked.connect(lambda _=False, aid=app["application_id"]: self._remove_app(aid))
         actions.addWidget(rem_btn)
-        actions.addStretch()
+        actions.addStretch(1)
         v.addLayout(actions)
         return card
 

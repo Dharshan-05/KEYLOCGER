@@ -3,9 +3,7 @@
   "version": "0.2.0",
   "database_path": "data\\forensics.db",
   "log_dir": "logs",
-  "watched_roots": [
-    "D:\\KEYLOGGER TEST"
-  ],
+  "watched_roots": [],
   "approved_dev_apps": [
     "Code.exe",
     "devenv.exe",
@@ -20,26 +18,37 @@
     "cmd.exe",
     "python.exe"
   ],
+  "auto_authorize_selected_apps": true,
+  "auto_track_apps": [
+    "brave.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "Code.exe",
+    "Antigravity.exe",
+    "Antigravity IDE.exe",
+    "Antigravity-x64.exe",
+    "WindowsTerminal.exe",
+    "pwsh.exe",
+    "powershell.exe",
+    "cmd.exe",
+    "Cursor.exe",
+    "Notepad.exe"
+  ],
   "idle_threshold_seconds": 300,
   "retention_days": 365,
   "keyboard_analytics": {
     "enabled": true,
     "consent_granted": true,
     "global_monitoring_enabled": true,
+    "auto_start_on_launch": false,
     "aggregate_interval_seconds": 60,
-    "fn_vk_code": null
+    "fn_vk_code": null,
+    "listener_backend": "auto"
   },
   "content_tracking": {
-    "consent_granted": true,
-    "selected_apps": [
-      "Antigravity.exe",
-      "Code.exe",
-      "Cursor.exe",
-      "devenv.exe",
-      "notepad++.exe",
-      "notepad.exe",
-      "brave.exe"
-    ]
+    "consent_granted": false,
+    "selected_apps": []
   },
   "reporting": {
     "report_dir_name": "FORENSIC_REPORTS",
