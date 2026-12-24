@@ -573,6 +573,28 @@ class ApplicationAccessManager:
     ) -> str:
         ev_id = f"APPEVT-{uuid.uuid4().hex[:12].upper()}"
         ts = now_bundle(include_monotonic=False).utc_timestamp
+        if (
+            self.db.fetch_one(
+                "SELECT 1 FROM application_registry WHERE application_id = ?",
+                (application_id,),
+            )
+            is None
+        ):
+            logger.debug(
+                "Skipping application event %s: application_id %s not in registry",
+                event_type,
+                application_id,
+            )
+            return ""
+        eff_session_id = session_id
+        if eff_session_id is not None and (
+            self.db.fetch_one(
+                "SELECT 1 FROM sessions WHERE session_id = ?",
+                (eff_session_id,),
+            )
+            is None
+        ):
+            eff_session_id = None
         try:
             self.db.execute(
                 """
@@ -580,10 +602,10 @@ class ApplicationAccessManager:
                     event_id, application_id, session_id, event_type, timestamp, metadata_json
                 ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (ev_id, application_id, session_id, event_type, ts, json.dumps(metadata or {})),
+                (ev_id, application_id, eff_session_id, event_type, ts, json.dumps(metadata or {})),
             )
         except sqlite3.IntegrityError as exc:
-            logger.warning(
+            logger.debug(
                 "Could not record application event %s for %s: %s",
                 event_type,
                 application_id,

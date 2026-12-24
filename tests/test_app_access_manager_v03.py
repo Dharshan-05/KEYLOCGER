@@ -54,10 +54,13 @@ def test_touch_activity_recreates_application_row_if_it_disappears(tmp_path: Pat
 
 
 def test_record_app_event_logs_and_ignores_missing_application_fk(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
     db = ForensicsDatabase(tmp_path / "missing_app_event.db")
     mgr = ApplicationAccessManager(db, SecurityPrivacyManager())
 
-    assert mgr.record_app_event("missing-app", "APP_ACTIVITY_OBSERVED") == ""
+    with caplog.at_level(logging.DEBUG):
+        assert mgr.record_app_event("missing-app", "APP_ACTIVITY_OBSERVED") == ""
     assert "application event" in caplog.text.lower()
 
 
@@ -317,3 +320,54 @@ def test_master_software_catalog_auto_detect_and_excludes_password_managers(tmp_
         assert st is not None and st["status"] == "AUTHORIZED"
         assert st["permissions"][PERMISSION_ACTIVITY] is True
         assert st["permissions"][PERMISSION_KEYBOARD] is True
+
+
+def test_shutdown_and_missing_fk_do_not_raise_or_log_errors(tmp_path: Path, caplog) -> None:
+    import logging
+    from gdfo.adapters.base import ActiveWindowInfo, BaseOSAdapter, PlatformCapabilities
+    from gdfo.monitoring.live_monitor import LiveDevelopmentMonitor
+
+    class _LocalOS(BaseOSAdapter):
+        def get_capabilities(self):
+            return PlatformCapabilities("Windows", "11", True, True, True, True, False)
+
+        def get_active_window(self):
+            return ActiveWindowInfo("editor.exe", "doc.txt", 42)
+
+        def get_idle_seconds(self):
+            return 0.0
+
+    db = ForensicsDatabase(tmp_path / "fk_shutdown.db")
+    sec = SecurityPrivacyManager()
+    sec.set_keyboard_consent(True)
+    cfg = AppConfig(database_path=str(tmp_path / "fk_shutdown.db"), keyboard_consent_granted=True)
+    mgr = ApplicationAccessManager(db, sec)
+
+    fake_exe = tmp_path / "editor.exe"
+    fake_exe.write_bytes(b"MZ-ed")
+    app = mgr.register_manual_executable(fake_exe)
+    app_id = app["application_id"]
+
+    with caplog.at_level(logging.WARNING):
+        # 1. Missing application_id skips cleanly without warning/error
+        assert mgr.record_app_event("MISSING-APP-ID", "APP_ACTIVITY_OBSERVED", session_id="NO-SUCH-SESSION") == ""
+
+        # 2. Valid application_id with non-existent session_id stores event with session_id=None
+        ev_id = mgr.record_app_event(app_id, "APP_ACTIVITY_OBSERVED", session_id="NO-SUCH-SESSION", metadata={"ok": True})
+        assert ev_id.startswith("APPEVT-")
+        row = db.fetch_one("SELECT session_id FROM application_monitoring_events WHERE event_id = ?", (ev_id,))
+        assert row is not None and row["session_id"] is None
+
+        # 3. _track_app_switch during stop_monitoring() / stale session raises no IntegrityError or ERROR log
+        mon = LiveDevelopmentMonitor(db, cfg, _LocalOS(), sec)
+        mon.keyboard.enable_os_hook = False
+        sid = mon.start_monitoring("GLOBAL")
+        mon._track_app_switch("editor.exe", "doc.txt", 42, str(fake_exe), "DELETED-SESSION-ID")
+        mon.stop_monitoring()
+        assert mon._shutting_down is True
+        # Calling _track_app_switch after shutdown started is safely ignored
+        mon._track_app_switch("other.exe", "other.txt", 99, "", sid)
+
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert not [r for r in caplog.records if "FOREIGN KEY" in r.getMessage()]
+    db.close()

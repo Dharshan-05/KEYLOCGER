@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 import time
 import uuid
@@ -83,6 +84,7 @@ class LiveDevelopmentMonitor:
         self._stop_event = threading.Event()
         self._stop_lock = threading.Lock()
         self._stop_complete = True
+        self._shutting_down = False
         self._last_app_name: str | None = None
         self._last_app_usage_id: str | None = None
         self._last_app_pid: int | None = None
@@ -121,10 +123,10 @@ class LiveDevelopmentMonitor:
             return False
         if self.security.is_app_excluded(app_name):
             return False
+        if self.config.global_keyboard_monitoring_enabled:
+            return True
         explicit = self.app_access.is_permission_enabled(app_name, PERMISSION_KEYBOARD, exe_path)
-        if explicit is not None:
-            return bool(explicit)
-        return bool(self.config.global_keyboard_monitoring_enabled)
+        return bool(explicit) if explicit is not None else False
 
     def _has_any_keyboard_target(self) -> bool:
         if self.config.global_keyboard_monitoring_enabled:
@@ -173,6 +175,7 @@ class LiveDevelopmentMonitor:
 
         session_id = self.session_manager.start_session(scope_id)
         self._stop_complete = False
+        self._shutting_down = False
         ts = now_bundle(include_monotonic=False)
         self.db.insert_event(
             event_id=f"EVT-{uuid.uuid4().hex[:12].upper()}",
@@ -264,6 +267,7 @@ class LiveDevelopmentMonitor:
         with self._stop_lock:
             if self._stop_complete and self.session_manager.current_session is None:
                 return None
+            self._shutting_down = True
             self._stop_event.set()
             if self._poll_thread is not None:
                 try:
@@ -302,12 +306,12 @@ class LiveDevelopmentMonitor:
             return stopped_id
 
     def _poll_loop(self) -> None:
-        while not self._stop_event.is_set():
+        while not self._stop_event.is_set() and not self._shutting_down:
             try:
                 ctx = self.session_manager.current_session
-                if ctx is not None and ctx.state.value == "ACTIVE":
+                if ctx is not None and ctx.state.value == "ACTIVE" and not self._shutting_down:
                     win = self.os_adapter.get_active_window()
-                    if win is not None:
+                    if win is not None and not self._shutting_down:
                         self._track_app_switch(
                             win.process_name,
                             win.window_title_redacted,
@@ -315,16 +319,24 @@ class LiveDevelopmentMonitor:
                             win.exe_path,
                             ctx.session_id,
                         )
+                    if self._shutting_down:
+                        break
                     idle_sec = self.os_adapter.get_idle_seconds()
                     if idle_sec is not None and idle_sec >= self.config.idle_threshold_seconds:
                         self.session_manager.record_idle_interval(idle_sec)
                     if (
-                        self.keyboard.is_running
+                        not self._shutting_down
+                        and self.keyboard.is_running
                         and not self.keyboard.is_paused
                         and time.monotonic() - self._last_kb_flush_mono >= min(5, self.config.keyboard_aggregate_interval_seconds)
                     ):
                         self.keyboard.flush(project_id=ctx.project_id, session_id=ctx.session_id)
                         self._last_kb_flush_mono = time.monotonic()
+            except sqlite3.IntegrityError as exc:
+                if self._shutting_down or self._stop_event.is_set():
+                    logger.debug("Skipping poll iteration DB write during shutdown: %s", exc)
+                else:
+                    logger.exception("Live-monitor polling iteration failed; monitoring will continue")
             except Exception:
                 logger.exception("Live-monitor polling iteration failed; monitoring will continue")
             self._stop_event.wait(1.0)
@@ -337,14 +349,19 @@ class LiveDevelopmentMonitor:
         exe_path: str,
         session_id: str | None,
     ) -> None:
+        if self._shutting_down or self._stop_event.is_set():
+            return
         if self._last_app_name == app_name and self._last_app_usage_id:
             # Update active interval duration in-place (no duplicate rows)
             duration = max(0.0, time.monotonic() - self._last_app_start_mono)
             ts_now = now_bundle(include_monotonic=False)
-            self.db.execute(
-                "UPDATE application_usage SET end_utc = ?, duration_seconds = ? WHERE usage_id = ?",
-                (ts_now.utc_timestamp, round(duration, 2), self._last_app_usage_id),
-            )
+            try:
+                self.db.execute(
+                    "UPDATE application_usage SET end_utc = ?, duration_seconds = ? WHERE usage_id = ?",
+                    (ts_now.utc_timestamp, round(duration, 2), self._last_app_usage_id),
+                )
+            except sqlite3.IntegrityError as exc:
+                logger.debug("Skipped active app duration update during shutdown: %s", exc)
             return
 
         self._flush_active_app()
@@ -353,7 +370,12 @@ class LiveDevelopmentMonitor:
         self._current_foreground_app = app_name
         self._current_foreground_exe = exe_path
         self._last_app_name = app_name
-        self.app_access.touch_application_activity(app_name, exe_path=exe_path, pid=pid, session_id=session_id)
+        try:
+            self.app_access.touch_application_activity(app_name, exe_path=exe_path, pid=pid, session_id=session_id)
+        except sqlite3.IntegrityError as exc:
+            logger.debug("Skipped app activity touch during shutdown: %s", exc)
+        if self._shutting_down or self._stop_event.is_set():
+            return
         self._last_app_usage_id = f"APP-{uuid.uuid4().hex[:12].upper()}"
         self._last_app_pid = pid
         self._last_app_exe = exe_path
@@ -362,39 +384,59 @@ class LiveDevelopmentMonitor:
         self._last_app_start_utc = ts.utc_timestamp
         self._last_app_start_mono = time.monotonic()
 
-        self.db.execute(
-            """
+        eff_session_id = session_id
+        if eff_session_id is not None and (
+            self.db.fetch_one("SELECT 1 FROM sessions WHERE session_id = ?", (eff_session_id,))
+            is None
+        ):
+            eff_session_id = None
+
+        insert_sql = """
             INSERT INTO application_usage (
                 usage_id, project_id, session_id, app_name, window_title_redacted,
                 start_utc, end_utc, duration_seconds, confidence_status, is_demo,
                 pid, exe_path, attribution_status
             ) VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, ?, 0, ?, ?, ?)
-            """,
-            (
-                self._last_app_usage_id,
-                attr_pid,
-                session_id,
-                app_name,
-                title_redacted[:64],
-                ts.utc_timestamp,
-                ts.utc_timestamp,
-                ConfidenceStatus.VERIFIED.value,
-                pid,
-                exe_path,
-                attr_status,
-            ),
+        """
+        insert_params = (
+            self._last_app_usage_id,
+            attr_pid,
+            eff_session_id,
+            app_name,
+            title_redacted[:64],
+            ts.utc_timestamp,
+            ts.utc_timestamp,
+            ConfidenceStatus.VERIFIED.value,
+            pid,
+            exe_path,
+            attr_status,
         )
+        try:
+            self.db.execute(insert_sql, insert_params)
+        except sqlite3.IntegrityError as exc:
+            logger.debug("FK IntegrityError in _track_app_switch for %s: %s", app_name, exc)
+            if not self._shutting_down and not self._stop_event.is_set():
+                try:
+                    self.app_access.touch_application_activity(
+                        app_name, exe_path=exe_path, pid=pid, session_id=eff_session_id
+                    )
+                except sqlite3.IntegrityError:
+                    pass
+            return
 
-        self.evidence_engine.record_event(
-            project_id=attr_pid,
-            session_id=session_id,
-            event_source="AppMonitor",
-            event_type="APP_FOCUSED",
-            confidence=ConfidenceStatus.VERIFIED,
-            summary=f"Focused {app_name} (attribution={attr_status})",
-            payload={"app_name": app_name, "pid": pid, "exe_path": exe_path},
-            attribution_status=attr_status,
-        )
+        try:
+            self.evidence_engine.record_event(
+                project_id=attr_pid,
+                session_id=eff_session_id,
+                event_source="AppMonitor",
+                event_type="APP_FOCUSED",
+                confidence=ConfidenceStatus.VERIFIED,
+                summary=f"Focused {app_name} (attribution={attr_status})",
+                payload={"app_name": app_name, "pid": pid, "exe_path": exe_path},
+                attribution_status=attr_status,
+            )
+        except sqlite3.IntegrityError as exc:
+            logger.debug("Skipped APP_FOCUSED event during shutdown: %s", exc)
 
     def _flush_active_app(self) -> None:
         if not self._last_app_name or not self._last_app_start_utc or not self._last_app_usage_id:
