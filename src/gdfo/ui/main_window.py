@@ -6,10 +6,7 @@ import json
 import logging
 import subprocess
 import sys
-import time
 from pathlib import Path
-
-import psutil
 
 from PySide6.QtCore import QSettings, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QGuiApplication
@@ -25,11 +22,9 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
-    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
-    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -47,16 +42,12 @@ from PySide6.QtWidgets import (
 
 from gdfo.adapters import get_os_adapter
 from gdfo.adapters.windows_startup import WindowsStartupManager
-from gdfo.analysis.evidence_manager import EvidenceConfidenceManager
-from gdfo.analysis.timeline_engine import TimelineReconstructionEngine
 from gdfo.core.config import AppConfig
-from gdfo.core.paths import get_persistent_data_dir, get_resource_path, is_frozen
+from gdfo.core.paths import get_persistent_data_dir, is_frozen
 from gdfo.core.security import SecurityPrivacyManager
 from gdfo.db.database import ForensicsDatabase
-from gdfo.monitoring.document_recorder import ProjectDocumentRecorder
-from gdfo.monitoring.keyboard_layout import FN_COMBO_KEYS, FilteredKeyboardAnalytics, format_function_layer_display, key_group_for_id, query_filtered_keyboard_analytics
+from gdfo.monitoring.keyboard_layout import FilteredKeyboardAnalytics, format_function_layer_display, key_group_for_id, query_filtered_keyboard_analytics
 from gdfo.monitoring.live_monitor import LiveDevelopmentMonitor
-from gdfo.monitoring.text_recorder import AuthorizedTextRecorder
 from gdfo.reporting.pdf_generator import ConsolidatedPDFGenerator
 from gdfo.ui.app_access_page import ApplicationAccessManagerPage
 from gdfo.ui.keyboard_widget import FullKeyboardWidget
@@ -134,10 +125,6 @@ class ForensicsMainWindow(QMainWindow):
         self.security = SecurityPrivacyManager(config.approved_dev_apps)
         self.security.set_keyboard_consent(config.keyboard_consent_granted)
 
-        self.evidence_manager = EvidenceConfidenceManager(db)
-        self.timeline_engine = TimelineReconstructionEngine(db)
-        self.doc_recorder = ProjectDocumentRecorder(db, self.security)
-        self.text_recorder = AuthorizedTextRecorder(db, self.security, config.watched_roots)
         self.pdf_generator = ConsolidatedPDFGenerator(db)
         self.monitor = LiveDevelopmentMonitor(
             db,
@@ -146,10 +133,6 @@ class ForensicsMainWindow(QMainWindow):
             self.security,
             on_project_activity=self._on_activity,
         )
-        self._editor_file_path: Path | None = None
-        self._editor_last_text: str = ""
-        self._editor_loading: bool = False
-        self._kb_heatmap_cards: dict[str, QLabel] = {}
         self._quitting: bool = False
         self._keypen_proc: subprocess.Popen | None = None
         self._keypen_listener: object | None = None
@@ -907,146 +890,6 @@ class ForensicsMainWindow(QMainWindow):
         Path(dest).write_text(json.dumps(rows, indent=2), encoding="utf-8")
         QMessageBox.information(self, "Export Complete", f"Exported {len(rows)} session(s) to {dest}")
 
-    def _open_editor_file(self) -> None:
-        path_str, _ = QFileDialog.getOpenFileName(self, "Open Authorized Document", "", "Text & Code (*.txt *.md *.py *.json *.log);;All Files (*)")
-        if not path_str:
-            return
-        p = Path(path_str)
-        content = p.read_text(encoding="utf-8", errors="replace")
-        self._editor_loading = True
-        self._editor_file_path = p
-        self._editor_last_text = content
-        self.doc_file_lbl.setText(f"Editing: {p}")
-        self.doc_editor.setPlainText(content)
-        self._editor_loading = False
-
-    def _on_editor_text_changed(self) -> None:
-        if self._editor_loading or self._editor_file_path is None:
-            return
-        new_text = self.doc_editor.toPlainText()
-        if new_text == self._editor_last_text:
-            return
-        ctx = self.monitor.session_manager.current_session
-        cur = self.doc_editor.textCursor()
-        try:
-            self.text_recorder.record_document_diff(
-                project_id="GLOBAL",
-                file_path=self._editor_file_path,
-                before_text=self._editor_last_text,
-                after_text=new_text,
-                session_id=ctx.session_id if ctx else None,
-                is_unsaved=True,
-                cursor_pos=cur.position(),
-                selection_start=cur.selectionStart(),
-                selection_end=cur.selectionEnd(),
-            )
-            self._editor_last_text = new_text
-        except Exception:
-            pass
-
-    def _save_editor_file(self) -> None:
-        if self._editor_file_path is None:
-            QMessageBox.warning(self, "No Document", "Open a document first.")
-            return
-        content = self.doc_editor.toPlainText()
-        self._editor_file_path.write_text(content, encoding="utf-8")
-        ctx = self.monitor.session_manager.current_session
-        cur = self.doc_editor.textCursor()
-        try:
-            self.text_recorder.record_document_diff(
-                project_id="GLOBAL",
-                file_path=self._editor_file_path,
-                before_text=self._editor_last_text,
-                after_text=content,
-                session_id=ctx.session_id if ctx else None,
-                is_unsaved=False,
-                cursor_pos=cur.position(),
-                selection_start=cur.selectionStart(),
-                selection_end=cur.selectionEnd(),
-                action_override="DOCUMENT_SAVED",
-            )
-        except Exception:
-            pass
-        self.doc_recorder.record_document_save(
-            project_id="GLOBAL",
-            file_path=self._editor_file_path,
-            session_id=ctx.session_id if ctx else None,
-        )
-        self.refresh_all_views()
-
-    def _step_eth_row(self, delta: int) -> None:
-        cnt = self.eth_tbl.rowCount()
-        if cnt == 0:
-            return
-        cur = self.eth_tbl.currentRow()
-        nxt = max(0, min(cnt - 1, (0 if cur < 0 else cur + delta)))
-        self.eth_tbl.selectRow(nxt)
-
-    def _export_exact_text_history(self) -> None:
-        doc_val = self.eth_doc_combo.currentText()
-        if doc_val == "All Documents":
-            QMessageBox.warning(self, "Select Document", "Select a specific document to export.")
-            return
-        dest, _ = QFileDialog.getSaveFileName(self, "Export Document Text History", "document_history.json", "JSON (*.json)")
-        if dest:
-            self.text_recorder.export_document_history(doc_val, dest)
-            QMessageBox.information(self, "Export Complete", f"Exported exact document history to {dest}")
-
-    def _refresh_exact_text_history(self) -> None:
-        doc_val = None if self.eth_doc_combo.currentText() == "All Documents" else self.eth_doc_combo.currentText()
-        sess_val = None if self.eth_sess_combo.currentText() == "All Sessions" else self.eth_sess_combo.currentText()
-        q = self.eth_search_edit.text().strip() or None
-        rows = self.text_recorder.get_document_events(file_path=doc_val, session_id=sess_val, search_query=q)
-        self._eth_events_cache = rows
-        _populate_table(
-            self.eth_tbl,
-            [
-                [
-                    str(r.get("sequence_no") or 0),
-                    r["ist_timestamp"],
-                    r["action"],
-                    r["editor_name"],
-                    "UNSAVED" if r["is_unsaved"] else "SAVED",
-                    (r["inserted_text"] or r["deleted_text"] or "").replace("\n", " ")[:70],
-                ]
-                for r in rows
-            ],
-        )
-        if doc_val:
-            txt, complete, note = self.text_recorder.reconstruct_document_state(doc_val)
-            self.eth_full_viewer.setPlainText(txt)
-            self.eth_info_lbl.setText(f"Document: {doc_val} | Events: {len(rows)} | {note}")
-        elif rows:
-            self.eth_info_lbl.setText(f"Showing {len(rows)} authorized document text event(s).")
-        else:
-            self.eth_full_viewer.setPlainText("")
-            self.eth_diff_viewer.setHtml("")
-            self.eth_info_lbl.setText("No authorized document text events recorded.")
-
-    def _on_eth_row_selected(self) -> None:
-        row_idx = self.eth_tbl.currentRow()
-        if row_idx < 0 or row_idx >= len(self._eth_events_cache):
-            return
-        ev = self._eth_events_cache[row_idx]
-        fp = str(ev["file_path"])
-        seq = int(ev.get("sequence_no") or 0)
-        txt, _complete, note = self.text_recorder.reconstruct_document_state(fp, up_to_sequence=seq if seq > 0 else None)
-        self.eth_full_viewer.setPlainText(txt)
-        self.eth_info_lbl.setText(
-            f"File: {fp} | Seq: {seq} | Time: {ev['ist_timestamp']} | Editor: {ev['editor_name']} | "
-            f"Cursor: {ev.get('cursor_pos', 0)} | {note}"
-        )
-        esc = lambda s: str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br>")
-        ins_html = f"<span style='background-color:#052E16; color:#86EFAC;'>{esc(ev.get('inserted_text') or '')}</span>" if ev.get("inserted_text") else ""
-        del_html = f"<span style='background-color:#450A0A; color:#FCA5A5; text-decoration:line-through;'>{esc(ev.get('deleted_text') or '')}</span>" if ev.get("deleted_text") else ""
-        html = (
-            f"<div><b>Action:</b> {esc(ev['action'])} ({esc(ev['ist_timestamp'])})</div>"
-            f"<div style='margin-top:6px;'><b>Changes:</b> {del_html} {ins_html}</div>"
-            f"<hr><div><b>Before:</b><pre>{esc(ev.get('before_text') or '')}</pre></div>"
-            f"<div><b>After:</b><pre>{esc(ev.get('after_text') or '')}</pre></div>"
-        )
-        self.eth_diff_viewer.setHtml(html)
-
     def _get_reports_dir(self) -> Path:
         if is_frozen():
             return get_persistent_data_dir() / "data" / "reports"
@@ -1204,7 +1047,6 @@ class ForensicsMainWindow(QMainWindow):
         self.config.watched_roots = []
         self.config.content_tracking_apps = []
         self.config.content_tracking_consent_granted = False
-        self.text_recorder.authorized_roots = []
         self.monitor.text_recorder.authorized_roots = []
         WindowsStartupManager().set_startup_enabled(self.set_startup_chk.isChecked())
         self.config.save(AppConfig.resolve_user_config_path())
@@ -1276,10 +1118,6 @@ class ForensicsMainWindow(QMainWindow):
         shortcuts: dict[str, int] = dict(metrics.get("shortcut_counts") or {})  # type: ignore[arg-type]
         sc_txt = ", ".join(f"{k}:{v}" for k, v in sorted(shortcuts.items())) or "None"
         self.kb_shortcuts_lbl.setText(f"Shortcuts: {sc_txt}")
-
-        for k, card in self._kb_heatmap_cards.items():
-            cnt = heatmap.get(k, 0)
-            card.setText(f"{k}\n{cnt}")
 
         tab_idx = self.stack.currentIndex()
         try:

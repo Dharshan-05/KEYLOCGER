@@ -44,7 +44,6 @@ from gdfo.monitoring.keyboard_layout import (
     key_group_for_id,
     query_filtered_keyboard_analytics,
 )
-from gdfo.monitoring.text_recorder import AuthorizedTextRecorder
 from gdfo.reporting.external_log_reader import ExternalKeyloggerLogSummary, load_external_keylogger_log
 from gdfo.reporting.report_model import (
     EvidenceAvailability,
