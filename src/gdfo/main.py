@@ -140,6 +140,21 @@ def _configure_hidpi() -> None:
         pass
 
 
+def _show_already_running_message() -> None:
+    """Show a native Win32 info dialog without initializing Qt (stderr fallback elsewhere)."""
+    msg = "GDFO is already running."
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.user32.MessageBoxW(0, msg, "GDFO", 0x00000040)
+            return
+        except Exception:
+            pass
+    try:
+        sys.stderr.write(f"{msg}\n")
+    except Exception:
+        pass
+
+
 def _show_startup_error_dialog(message: str) -> None:
     """Display a user-friendly startup error dialog even if initialization failed early."""
     try:
@@ -164,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
 
     _set_windows_app_id()
     if not args.headless_check and not _acquire_single_instance():
-        _show_startup_error_dialog("GDFO is already running.")
+        _show_already_running_message()
         return 1
 
     logger = None

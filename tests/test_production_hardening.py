@@ -53,14 +53,24 @@ class _FakeListener:
 
 
 def test_single_instance_mutex_blocks_second_instance(monkeypatch, tmp_path):
-    dialogs: list[str] = []
+    qt_dialogs: list[str] = []
+    msgbox_calls: list[tuple] = []
     closed_handles: list[int] = []
     seen_mutex_names: list[str] = []
-    monkeypatch.setattr(main_mod, "_show_startup_error_dialog", dialogs.append)
+    monkeypatch.setattr(main_mod, "_show_startup_error_dialog", qt_dialogs.append)
     monkeypatch.setattr(main_mod.sys, "platform", "win32")
     monkeypatch.setattr(main_mod, "get_persistent_data_dir", lambda: tmp_path)
     monkeypatch.setattr(main_mod, "_INSTANCE_MUTEX_HANDLE", None)
     monkeypatch.setattr(main_mod, "_INSTANCE_LOCK_PATH", None)
+    monkeypatch.setattr(
+        main_mod.ctypes,
+        "windll",
+        SimpleNamespace(
+            user32=SimpleNamespace(MessageBoxW=lambda *a: msgbox_calls.append(a) or 1),
+            shell32=SimpleNamespace(SetCurrentProcessExplicitAppUserModelID=lambda _id: None),
+        ),
+        raising=False,
+    )
 
     class _FakeFn:
         def __init__(self, impl):
@@ -71,7 +81,7 @@ def test_single_instance_mutex_blocks_second_instance(monkeypatch, tmp_path):
         def __call__(self, *args):
             return self._impl(*args)
 
-    # 1. ERROR_ALREADY_EXISTS (183) with handle 0 -> returns False and main() exits 1
+    # 1. ERROR_ALREADY_EXISTS (183) with handle 0 -> native MessageBoxW, NO Qt dialog, exit 1
     fake_k32_exists = SimpleNamespace(
         CreateMutexW=_FakeFn(lambda _s, _o, name: (seen_mutex_names.append(name) or 0)),
         CloseHandle=_FakeFn(lambda h: closed_handles.append(h) or True),
@@ -82,7 +92,8 @@ def test_single_instance_mutex_blocks_second_instance(monkeypatch, tmp_path):
     rc = main_mod.main([])
     assert rc == 1
     assert seen_mutex_names[-1] == "Local\\GDFO_SINGLE_INSTANCE"
-    assert dialogs and "already running" in dialogs[0].lower()
+    assert qt_dialogs == []
+    assert msgbox_calls == [(0, "GDFO is already running.", "GDFO", 0x00000040)]
 
     # 2. Normal handle + err 0 -> returns True and stores handle globally
     fake_k32_ok = SimpleNamespace(
