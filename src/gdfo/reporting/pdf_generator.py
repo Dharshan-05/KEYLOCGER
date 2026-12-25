@@ -374,6 +374,7 @@ class ConsolidatedPDFGenerator:
         fn_detectable: bool | None = None,
         fn_supported: bool = True,
         external_log_path: Path | str | None = None,
+        idle_threshold_seconds: int = 300,
     ) -> GeneratedReportResult:
         """Build the consolidated 14-section PDF/Markdown/TXT/JSON report atomically."""
         ts = now_bundle(include_monotonic=False)
@@ -730,7 +731,16 @@ class ConsolidatedPDFGenerator:
             ])
         if len(sess_rows) == 1:
             sess_rows.append(["NONE", "-", "-", "-", "0.0s", "0.0s"])
-        add_section(4, "Session Start/Stop History", [f"Availability: {availability['sessions']}"], sess_rows, [80, 105, 104, 104, 50, 50])
+        add_section(
+            4,
+            "Session Start/Stop History",
+            [
+                f"Availability: {availability['sessions']}",
+                f"Idle counts only input gaps longer than the configured idle threshold ({idle_threshold_seconds} seconds). Shorter pauses are not counted as idle.",
+            ],
+            sess_rows,
+            [80, 105, 104, 104, 50, 50],
+        )
 
         # 5. Complete Timestamped Forensic Timeline
         tl_rows = [["UTC", "IST", "Source", "Type", "Confidence", "Summary"]]

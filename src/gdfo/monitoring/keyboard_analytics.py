@@ -374,7 +374,9 @@ class KeyboardAnalyticsCollector:
         self._hook_ready = threading.Event()
         self._hook_installed = False
         self._hook_cb: object | None = None
-        self._raw_queue: queue.SimpleQueue[tuple[int, bool, float] | None] = queue.SimpleQueue()
+        self._raw_queue: queue.Queue[tuple[int, bool, bool, float] | None] = queue.Queue(maxsize=50000)
+        self._health_status: str = "OK"
+        self._hook_restart_attempts: int = 0
         self._consumer_thread: threading.Thread | None = None
         self._cached_app: str = "desktop"
         self._cached_exe: str = ""
@@ -628,6 +630,25 @@ class KeyboardAnalyticsCollector:
         self._hook_ready.wait(timeout=2.0)
         return self._hook_installed
 
+    def _enqueue_raw_event(self, item: tuple[int, bool, bool, float] | None) -> None:
+        """Enqueue a raw VK event into the bounded queue; drop oldest on overflow."""
+        try:
+            self._raw_queue.put_nowait(item)
+        except queue.Full:
+            try:
+                self._raw_queue.get_nowait()
+                self._dropped_events_estimate += 1
+            except queue.Empty:
+                pass
+            try:
+                self._raw_queue.put_nowait(item)
+            except queue.Full:
+                self._dropped_events_estimate += 1
+
+    def get_health(self) -> str:
+        """Return simplified thread health status: OK, DEGRADED, or FAILED."""
+        return self._health_status
+
     def _stop_windows_hook(self) -> None:
         if self._hook_thread_id is not None and platform.system().lower() == "windows":
             try:
@@ -638,7 +659,7 @@ class KeyboardAnalyticsCollector:
             self._hook_thread.join(timeout=2.0)
             self._hook_thread = None
             self._hook_thread_id = None
-        self._raw_queue.put(None)
+        self._enqueue_raw_event(None)
         if self._consumer_thread is not None:
             self._consumer_thread.join(timeout=2.0)
             self._consumer_thread = None
@@ -664,32 +685,39 @@ class KeyboardAnalyticsCollector:
 
     def _consumer_loop(self) -> None:
         """Process queued raw VK events off the WH_KEYBOARD_LL thread so the OS hook never times out."""
-        while True:
-            item = self._raw_queue.get()
-            if item is None:
-                break
-            try:
-                vk, is_ext, is_down, now_m = item
-                if not self._running or self._paused:
-                    continue
-                if not self._callback_seen:
-                    self._callback_seen = True
-                    self._collector_health = "HEALTHY (RECEIVING_EVENTS)"
-                    self._logger.info("First WH_KEYBOARD_LL callback event received by consumer worker.")
-                app_n, exe_p, pid_v, title_v = self._resolve_foreground_context(now_m)
-                self.record_key_event(
-                    vk,
-                    is_down,
-                    app_n,
-                    window_title=title_v,
-                    exe_path=exe_p,
-                    pid=pid_v,
-                    monotonic_now=now_m,
-                    is_extended=is_ext,
-                )
-            except Exception as exc:
-                self._last_error = f"Keyboard consumer event handling error: {exc}"
-                self._logger.exception("%s", self._last_error)
+        try:
+            while True:
+                item = self._raw_queue.get()
+                if item is None:
+                    break
+                try:
+                    vk, is_ext, is_down, now_m = item
+                    if not self._running or self._paused:
+                        continue
+                    if not self._callback_seen:
+                        self._callback_seen = True
+                        self._collector_health = "HEALTHY (RECEIVING_EVENTS)"
+                        self._health_status = "OK"
+                        self._logger.info("First WH_KEYBOARD_LL callback event received by consumer worker.")
+                    app_n, exe_p, pid_v, title_v = self._resolve_foreground_context(now_m)
+                    self.record_key_event(
+                        vk,
+                        is_down,
+                        app_n,
+                        window_title=title_v,
+                        exe_path=exe_p,
+                        pid=pid_v,
+                        monotonic_now=now_m,
+                        is_extended=is_ext,
+                    )
+                except Exception as exc:
+                    self._health_status = "DEGRADED"
+                    self._last_error = f"Keyboard consumer event handling error: {exc}"
+                    self._logger.exception("%s", self._last_error)
+        except Exception as exc:
+            self._health_status = "FAILED"
+            self._last_error = f"Keyboard consumer thread crashed: {exc}"
+            self._logger.exception("%s", self._last_error)
 
     def handle_pynput_key_event(
         self,
@@ -776,9 +804,9 @@ class KeyboardAnalyticsCollector:
                 kb = ctypes.cast(l_param, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
                 is_ext = bool(int(kb.flags) & 0x01)
                 if w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                    self._raw_queue.put((int(kb.vkCode), is_ext, True, time.monotonic()))
+                    self._enqueue_raw_event((int(kb.vkCode), is_ext, True, time.monotonic()))
                 elif w_param in (WM_KEYUP, WM_SYSKEYUP):
-                    self._raw_queue.put((int(kb.vkCode), is_ext, False, time.monotonic()))
+                    self._enqueue_raw_event((int(kb.vkCode), is_ext, False, time.monotonic()))
             return int(user32.CallNextHookEx(None, n_code, w_param, l_param))
 
         self._hook_cb = HOOKPROC(_low_level_handler)
@@ -816,8 +844,25 @@ class KeyboardAnalyticsCollector:
             while self._running and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
+        except Exception as exc:
+            self._last_error = f"WH_KEYBOARD_LL hook loop error: {exc}"
+            self._logger.exception("%s", self._last_error)
+            if self._running and self._hook_restart_attempts < 1:
+                self._hook_restart_attempts += 1
+                self._health_status = "DEGRADED"
+                self._logger.warning("Attempting single restart of WH_KEYBOARD_LL hook thread.")
+                try:
+                    user32.UnhookWindowsHookEx(hook_id)
+                except Exception:
+                    pass
+                self._windows_hook_loop()
+                return
+            self._health_status = "FAILED"
         finally:
-            user32.UnhookWindowsHookEx(hook_id)
+            try:
+                user32.UnhookWindowsHookEx(hook_id)
+            except Exception:
+                pass
 
     def pause(self) -> None:
         self._paused = True

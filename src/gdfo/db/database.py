@@ -124,22 +124,32 @@ class ForensicsDatabase:
                 ),
             )
 
-    def apply_retention_policy(self, retention_days: int) -> int:
-        """Delete transient telemetry older than retention_days. Returns deleted row count."""
+    def cleanup_older_than(self, retention_days: int) -> int:
+        """Delete rows older than retention_days, children before parents (respects FKs)."""
         if retention_days <= 0:
             return 0
         cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat()
         deleted = 0
         with self.transaction():
             for table, col in [
-                ("events", "utc_timestamp"),
+                ("keyboard_events", "utc_timestamp"),
                 ("keyboard_stats", "window_start_utc"),
                 ("application_usage", "start_utc"),
+                ("events", "utc_timestamp"),
                 ("file_changes", "utc_timestamp"),
             ]:
                 cur = self._conn.execute(f"DELETE FROM {table} WHERE {col} < ?", (cutoff,))
                 deleted += cur.rowcount
+            cur = self._conn.execute(
+                "DELETE FROM sessions WHERE state != 'ACTIVE' AND COALESCE(stop_utc, start_utc) < ?",
+                (cutoff,),
+            )
+            deleted += cur.rowcount
         return deleted
+
+    def apply_retention_policy(self, retention_days: int) -> int:
+        """Delete transient telemetry older than retention_days. Returns deleted row count."""
+        return self.cleanup_older_than(retention_days)
 
     def clear_history(self) -> int:
         """Clear all recorded sessions, events, keyboard stats, and activity history."""

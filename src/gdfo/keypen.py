@@ -1,11 +1,17 @@
+import argparse
+import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path
+from typing import TextIO
 from pynput.keyboard import Key, KeyCode, Listener
 
 _active_listener: Listener | None = None
 _active_log_path: Path | None = None
+_active_log_file: TextIO | None = None
+_write_lock = threading.Lock()
 
 _NUMPAD_OP_MAP = {
     106: "*",
@@ -44,9 +50,74 @@ def _get_windows_lock_states() -> tuple[bool, bool]:
     return False, False
 
 
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if a process with the given PID is currently running."""
+    if pid <= 0:
+        return False
+    try:
+        import psutil
+
+        return bool(psutil.pid_exists(pid))
+    except Exception:
+        if sys.platform == "win32":
+            try:
+                import ctypes
+
+                SYNCHRONIZE = 0x00100000
+                PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+                handle = ctypes.windll.kernel32.OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, pid
+                )
+                if handle:
+                    ctypes.windll.kernel32.CloseHandle(handle)
+                    return True
+                return False
+            except Exception:
+                return False
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+
+def _acquire_keypen_lock() -> Path | None:
+    """Create a PID lockfile for keypen; return None if another live instance owns it."""
+    try:
+        from gdfo.core.paths import get_persistent_data_dir
+
+        lock_path = get_persistent_data_dir() / "keypen.lock"
+    except Exception:
+        lock_path = Path("keypen.lock")
+
+    if lock_path.exists():
+        try:
+            old_pid = int(lock_path.read_text(encoding="utf-8").strip())
+            if old_pid != os.getpid() and _is_pid_alive(old_pid):
+                return None
+        except (ValueError, OSError):
+            pass
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        pass
+    return lock_path
+
+
+def _release_keypen_lock(lock_path: Path | None) -> None:
+    if lock_path is None:
+        return
+    try:
+        if lock_path.exists():
+            lock_path.unlink()
+    except OSError:
+        pass
+
+
 def start_keypen_listener(log_path: Path | str = "log.txt") -> Listener:
-    """Start a pynput keyboard listener that appends keystrokes to log_path."""
-    global _active_listener, _active_log_path
+    """Start a pynput keyboard listener that appends keystrokes to log_path using a buffered handle."""
+    global _active_listener, _active_log_path, _active_log_file
 
     target = Path(log_path)
     resolved_target = target.resolve()
@@ -60,7 +131,9 @@ def start_keypen_listener(log_path: Path | str = "log.txt") -> Listener:
         _active_log_path = None
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.touch(exist_ok=True)  # exists immediately at startup
+    log_handle: TextIO = target.open("a", encoding="utf-8", buffering=1)
+    _active_log_file = log_handle
+    closed_flag = {"closed": False}
 
     held_ctrls: set = set()  # tracks held Ctrl keys idempotently (Ctrl_L / Ctrl_R)
     held_shifts: set = set()  # tracks held Shift keys (for Ctrl+Shift+Z Redo)
@@ -78,11 +151,14 @@ def start_keypen_listener(log_path: Path | str = "log.txt") -> Listener:
     }
 
     def _append(text: str, is_special: bool = False) -> None:
-        with target.open("a", encoding="utf-8") as f:
+        with _write_lock:
+            if closed_flag["closed"]:
+                return
             if is_special:
-                f.write(f" {text} ")
+                log_handle.write(f" {text} ")
             else:
-                f.write(text)
+                log_handle.write(text)
+            log_handle.flush()
 
     def _append_printable(text: str) -> None:
         nonlocal last_printable, last_printable_time
@@ -191,22 +267,77 @@ def start_keypen_listener(log_path: Path | str = "log.txt") -> Listener:
             held_shifts.discard(key)
 
     listener = Listener(on_press=write_to_file, on_release=on_release)
-    listener.start()
+    orig_stop = listener.stop
+
+    def _close_handle() -> None:
+        global _active_log_file
+        with _write_lock:
+            if not closed_flag["closed"]:
+                closed_flag["closed"] = True
+                try:
+                    log_handle.flush()
+                    log_handle.close()
+                except Exception:
+                    pass
+            if _active_log_file is log_handle:
+                _active_log_file = None
+
+    def _wrapped_stop() -> None:
+        try:
+            orig_stop()
+        finally:
+            _close_handle()
+
+    listener.stop = _wrapped_stop  # type: ignore[method-assign]
+    try:
+        listener.start()
+    except Exception:
+        _close_handle()
+        raise
     _active_listener = listener
     _active_log_path = resolved_target
     return listener
 
 
-if __name__ == "__main__":
-    import sys
+def _watch_parent_process(parent_pid: int, listener: Listener, check_interval: float = 2.0) -> None:
+    """Stop the listener and exit if the parent process dies."""
+    while getattr(listener, "running", False):
+        if not _is_pid_alive(parent_pid):
+            try:
+                listener.stop()
+            finally:
+                os._exit(0)
+        time.sleep(check_interval)
 
-    log_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("log.txt")
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="GDFO external keypen listener")
+    parser.add_argument("legacy_log_path", nargs="?", default=None, help="Optional positional log path")
+    parser.add_argument("--log-path", dest="log_path", default=None, help="Explicit output log file path")
+    parser.add_argument("--parent-pid", dest="parent_pid", type=int, default=None, help="Exit if parent PID dies")
+    args = parser.parse_args()
+
+    lock_path = _acquire_keypen_lock()
+    if lock_path is None:
+        print("Another keypen instance is already running; exiting.")
+        raise SystemExit(0)
+
+    log_path = Path(args.log_path or args.legacy_log_path or "log.txt")
     print(f"Logging to: {log_path.resolve()}")
     print("Type in ANOTHER window to test Ctrl+C and F1-F12. Ctrl+C here stops.\n")
 
     _listener = start_keypen_listener(log_path)
+    if args.parent_pid is not None:
+        watchdog = threading.Thread(
+            target=_watch_parent_process,
+            args=(args.parent_pid, _listener),
+            daemon=True,
+        )
+        watchdog.start()
     try:
         _listener.join()
     except KeyboardInterrupt:
-        _listener.stop()
         print("Stopped.")
+    finally:
+        _listener.stop()
+        _release_keypen_lock(lock_path)

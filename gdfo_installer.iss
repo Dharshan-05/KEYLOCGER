@@ -1,8 +1,9 @@
 [Setup]
 AppName=KEYLOCGER (GDFO)
 AppVersion=0.2.0
-AppPublisher=Dharshan
-DefaultDirName={autopf}\GDFO
+AppPublisher=BLACKVERSE
+DefaultDirName={localappdata}\Programs\GDFO
+PrivilegesRequired=lowest
 DefaultGroupName=GDFO
 OutputDir=Output
 OutputBaseFilename=KEYLOCGER-Setup

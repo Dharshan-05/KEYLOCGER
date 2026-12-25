@@ -154,6 +154,10 @@ class ExternalKeyloggerLogSummary:
         }
 
 
+_HASH_CHUNK_BYTES = 1024 * 1024  # 1 MB streaming hash chunks
+_TAIL_LIMIT_BYTES = 2 * 1024 * 1024  # Read only last 2 MB for preview/reconstruction
+
+
 def load_external_keylogger_log(
     log_path: Path | str | None,
     max_preview_lines: int = 500,
@@ -171,9 +175,25 @@ def load_external_keylogger_log(
             status="NOT_FOUND",
         )
 
+    trunc_error: str | None = None
     try:
-        raw_bytes = path.read_bytes()
         stat = path.stat()
+        file_size = stat.st_size
+        hasher = hashlib.sha256()
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(_HASH_CHUNK_BYTES)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+            if file_size > _TAIL_LIMIT_BYTES:
+                fh.seek(file_size - _TAIL_LIMIT_BYTES)
+                raw_bytes = fh.read(_TAIL_LIMIT_BYTES)
+                trunc_error = "LOG_TRUNCATED_TO_LAST_2MB"
+            else:
+                fh.seek(0)
+                raw_bytes = fh.read()
+        sha256 = hasher.hexdigest()
     except OSError as exc:
         return ExternalKeyloggerLogSummary(
             file_path=str(path),
@@ -182,7 +202,6 @@ def load_external_keylogger_log(
             error=str(exc),
         )
 
-    sha256 = hashlib.sha256(raw_bytes).hexdigest()
     modified_utc = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
@@ -224,7 +243,7 @@ def load_external_keylogger_log(
         file_path=str(path),
         exists=True,
         status=status,
-        file_size_bytes=len(raw_bytes),
+        file_size_bytes=file_size,
         sha256=sha256,
         modified_utc=modified_utc,
         line_count=len(raw_lines),
@@ -232,4 +251,5 @@ def load_external_keylogger_log(
         special_key_counts=special_counts,
         preview_lines=preview_lines,
         reconstructed_text=reconstructed_text,
+        error=trunc_error,
     )

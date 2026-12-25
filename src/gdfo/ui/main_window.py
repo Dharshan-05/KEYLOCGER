@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -798,7 +800,14 @@ class ForensicsMainWindow(QMainWindow):
         script_path = Path(__file__).resolve().parents[1] / "keypen.py"
         if script_path.exists():
             self._keypen_proc = subprocess.Popen(
-                [sys.executable, str(script_path)],
+                [
+                    sys.executable,
+                    str(script_path),
+                    "--log-path",
+                    str(self._get_keypen_log_path()),
+                    "--parent-pid",
+                    str(os.getpid()),
+                ],
                 cwd=str(script_path.parent),
             )
 
@@ -836,10 +845,18 @@ class ForensicsMainWindow(QMainWindow):
         self.refresh_all_views()
 
     def _clear_history(self) -> None:
+        if self.monitor.session_manager.current_session is not None:
+            QMessageBox.warning(
+                self,
+                "Monitoring Active",
+                "Stop monitoring before clearing history.",
+            )
+            return
         reply = QMessageBox.question(
             self,
             "Clear History",
-            "Clear all recorded sessions, keyboard stats, application intervals, and events?",
+            "Clear all recorded sessions, keyboard stats, app activity, events, and log.txt? "
+            "(Report folders in data/reports/ will also be deleted.)",
         )
         if reply == QMessageBox.StandardButton.Yes:
             self.db.clear_history()
@@ -854,6 +871,14 @@ class ForensicsMainWindow(QMainWindow):
                         candidate.write_text("", encoding="utf-8")
                     except OSError:
                         pass
+            reports_root = self._get_reports_dir()
+            if reports_root.exists() and reports_root.is_dir():
+                for child in reports_root.iterdir():
+                    if child.is_dir():
+                        try:
+                            shutil.rmtree(child)
+                        except OSError:
+                            pass
             self.refresh_all_views()
 
     def _recover_sessions(self) -> None:
@@ -896,6 +921,7 @@ class ForensicsMainWindow(QMainWindow):
             watched_roots=self.config.watched_roots,
             excluded_apps=self.config.excluded_apps,
             external_log_path=ext_log_path,
+            idle_threshold_seconds=self.config.idle_threshold_seconds,
         )
         self.rep_status_lbl.setText(
             f"Status: {res.overall_health} | Version: v{res.report_version} | Pages: {res.page_count} | "
@@ -1089,7 +1115,7 @@ class ForensicsMainWindow(QMainWindow):
         self.kb_total_lbl.setText(f"System-Wide Total Keys: {metrics.get('total_keys', 0)}")
         self.kb_speed_lbl.setText(f"Activity Speed: {float(metrics.get('keys_per_minute', 0.0)):.1f} keys/min")
         self.kb_active_lbl.setText(f"Active Typing: {float(metrics.get('active_typing_seconds', 0.0)):.1f}s")
-        self.kb_health_lbl.setText(f"Collector Health: {metrics.get('collector_health', 'STOPPED')}")
+        self.kb_health_lbl.setText(f"Collector Health: {self.monitor.get_health()}")
         self.kb_repeat_lbl.setText(f"Repeat Events: {metrics.get('repeat_events', 0)}")
         self.kb_last_lbl.setText(f"Last Activity: {metrics.get('last_activity_ist') or '-'}")
         mods: dict[str, int] = dict(metrics.get("modifier_counts") or {})  # type: ignore[arg-type]
@@ -1156,7 +1182,7 @@ class ForensicsMainWindow(QMainWindow):
             _populate_table(self.kb_tbl, live_rows)
         current_app = max(app_counts, key=lambda a: app_counts[a]) if app_counts else "-"
         self.lm_health_lbl.setText(
-            f"Collector Health: {metrics.get('collector_health', 'STOPPED')} | Active App: {current_app} | Watched Roots: {len(self.config.watched_roots)}"
+            f"Collector Health: {self.monitor.get_health()} | Active App: {current_app}"
         )
 
     def _on_kb_layout_changed(self, idx: int) -> None:

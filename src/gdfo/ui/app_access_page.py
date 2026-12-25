@@ -157,6 +157,17 @@ class ApplicationAccessManagerPage(QWidget):
         sub.setStyleSheet("color: #9CA3AF;")
         layout.addWidget(sub)
 
+        info_banner = QLabel(
+            "Global system-wide keyboard tracking is active (aggregate metadata only). "
+            "Per-app permissions below control application activity access, not global keyboard counts."
+        )
+        info_banner.setWordWrap(True)
+        info_banner.setStyleSheet(
+            "background-color: #1A1416; border: 1px solid #7F1D1D; border-left: 4px solid #B91C1C; "
+            "border-radius: 6px; padding: 8px 12px; color: #FCA5A5; font-size: 9pt;"
+        )
+        layout.addWidget(info_banner)
+
         ctrl_vbox = QVBoxLayout()
         ctrl_vbox.setSpacing(6)
 

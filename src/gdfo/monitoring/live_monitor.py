@@ -85,6 +85,7 @@ class LiveDevelopmentMonitor:
         self._stop_lock = threading.Lock()
         self._stop_complete = True
         self._shutting_down = False
+        self._health_status = "OK"
         self._last_app_name: str | None = None
         self._last_app_usage_id: str | None = None
         self._last_app_pid: int | None = None
@@ -305,41 +306,62 @@ class LiveDevelopmentMonitor:
                 self._notify_activity(ctx.project_id, "SESSION_STOP")
             return stopped_id
 
+    def get_health(self) -> str:
+        """Return overall monitor thread health: OK, DEGRADED, or FAILED."""
+        kb_health = self.keyboard.get_health() if hasattr(self.keyboard, "get_health") else "OK"
+        if "FAILED" in (self._health_status, kb_health):
+            return "FAILED"
+        if "DEGRADED" in (self._health_status, kb_health):
+            return "DEGRADED"
+        return "OK"
+
     def _poll_loop(self) -> None:
-        while not self._stop_event.is_set() and not self._shutting_down:
-            try:
-                ctx = self.session_manager.current_session
-                if ctx is not None and ctx.state.value == "ACTIVE" and not self._shutting_down:
-                    win = self.os_adapter.get_active_window()
-                    if win is not None and not self._shutting_down:
-                        self._track_app_switch(
-                            win.process_name,
-                            win.window_title_redacted,
-                            win.pid,
-                            win.exe_path,
-                            ctx.session_id,
-                        )
-                    if self._shutting_down:
-                        break
-                    idle_sec = self.os_adapter.get_idle_seconds()
-                    if idle_sec is not None and idle_sec >= self.config.idle_threshold_seconds:
-                        self.session_manager.record_idle_interval(idle_sec)
-                    if (
-                        not self._shutting_down
-                        and self.keyboard.is_running
-                        and not self.keyboard.is_paused
-                        and time.monotonic() - self._last_kb_flush_mono >= min(5, self.config.keyboard_aggregate_interval_seconds)
-                    ):
-                        self.keyboard.flush(project_id=ctx.project_id, session_id=ctx.session_id)
-                        self._last_kb_flush_mono = time.monotonic()
-            except sqlite3.IntegrityError as exc:
-                if self._shutting_down or self._stop_event.is_set():
-                    logger.debug("Skipping poll iteration DB write during shutdown: %s", exc)
-                else:
+        consecutive_errors = 0
+        try:
+            while not self._stop_event.is_set() and not self._shutting_down:
+                try:
+                    ctx = self.session_manager.current_session
+                    if ctx is not None and ctx.state.value == "ACTIVE" and not self._shutting_down:
+                        win = self.os_adapter.get_active_window()
+                        if win is not None and not self._shutting_down:
+                            self._track_app_switch(
+                                win.process_name,
+                                win.window_title_redacted,
+                                win.pid,
+                                win.exe_path,
+                                ctx.session_id,
+                            )
+                        if self._shutting_down:
+                            break
+                        idle_sec = self.os_adapter.get_idle_seconds()
+                        if idle_sec is not None and idle_sec >= self.config.idle_threshold_seconds:
+                            self.session_manager.record_idle_interval(idle_sec)
+                        if (
+                            not self._shutting_down
+                            and self.keyboard.is_running
+                            and not self.keyboard.is_paused
+                            and time.monotonic() - self._last_kb_flush_mono >= min(5, self.config.keyboard_aggregate_interval_seconds)
+                        ):
+                            self.keyboard.flush(project_id=ctx.project_id, session_id=ctx.session_id)
+                            self._last_kb_flush_mono = time.monotonic()
+                    consecutive_errors = 0
+                    if self._health_status == "DEGRADED":
+                        self._health_status = "OK"
+                except sqlite3.IntegrityError as exc:
+                    if self._shutting_down or self._stop_event.is_set():
+                        logger.debug("Skipping poll iteration DB write during shutdown: %s", exc)
+                    else:
+                        consecutive_errors += 1
+                        self._health_status = "DEGRADED" if consecutive_errors < 5 else "FAILED"
+                        logger.exception("Live-monitor polling iteration failed; monitoring will continue")
+                except Exception:
+                    consecutive_errors += 1
+                    self._health_status = "DEGRADED" if consecutive_errors < 5 else "FAILED"
                     logger.exception("Live-monitor polling iteration failed; monitoring will continue")
-            except Exception:
-                logger.exception("Live-monitor polling iteration failed; monitoring will continue")
-            self._stop_event.wait(1.0)
+                self._stop_event.wait(1.0)
+        except Exception:
+            self._health_status = "FAILED"
+            logger.exception("Live-monitor poll loop exited unexpectedly")
 
     def _track_app_switch(
         self,
