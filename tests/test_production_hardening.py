@@ -326,3 +326,117 @@ def test_bounded_queue_and_monitor_health(tmp_path):
     kb._health_status = "FAILED"
     assert mon.get_health() == "FAILED"
     db.close()
+
+
+def test_close_event_confirmation_tray_hint_and_idle_exit(tmp_path, monkeypatch):
+    from PySide6.QtGui import QCloseEvent
+
+    app = QApplication.instance() or QApplication([])
+    db = ForensicsDatabase(tmp_path / "close_ev.db")
+    cfg = AppConfig(database_path=str(tmp_path / "close_ev.db"))
+    win = mw_mod.ForensicsMainWindow(cfg, db)
+    tray_messages: list[tuple] = []
+    released: list[bool] = []
+    monkeypatch.setattr(win.tray_icon, "showMessage", lambda *a: tray_messages.append(a))
+    monkeypatch.setattr(win, "_release_instance_lock", lambda: released.append(True))
+
+    choice = {"label": "Cancel"}
+    shown_dialogs: list[list[str]] = []
+
+    class _FakeMsgBox:
+        Icon = mw_mod.QMessageBox.Icon
+        ButtonRole = mw_mod.QMessageBox.ButtonRole
+
+        def __init__(self, _parent=None):
+            self._buttons: list[tuple[str, object]] = []
+            self._clicked = None
+
+        def setWindowTitle(self, _t):
+            pass
+
+        def setIcon(self, _i):
+            pass
+
+        def setText(self, _t):
+            pass
+
+        def addButton(self, text, _role):
+            btn = SimpleNamespace(text=text)
+            self._buttons.append((text, btn))
+            return btn
+
+        def setDefaultButton(self, _btn):
+            pass
+
+        def exec(self):
+            shown_dialogs.append([t for t, _ in self._buttons])
+            for t, b in self._buttons:
+                if t == choice["label"]:
+                    self._clicked = b
+                    break
+
+        def clickedButton(self):
+            return self._clicked
+
+    monkeypatch.setattr(mw_mod, "QMessageBox", _FakeMsgBox)
+
+    try:
+        # 1. Idle close exits cleanly without showing confirmation dialog
+        ev_idle = QCloseEvent()
+        win.closeEvent(ev_idle)
+        assert ev_idle.isAccepted() is True
+        assert shown_dialogs == []
+        assert len(released) == 1
+
+        # 2. Active session -> Cancel ignores close
+        win._shutdown_done = False
+        win.monitor.session_manager.start_session("GLOBAL")
+        win.show()
+        choice["label"] = "Cancel"
+        ev_cancel = QCloseEvent()
+        win.closeEvent(ev_cancel)
+        assert ev_cancel.isAccepted() is False
+        assert len(shown_dialogs) == 1
+        assert "Stop Monitoring & Exit" in shown_dialogs[0]
+        assert "Minimize to Tray (Keep Monitoring)" in shown_dialogs[0]
+        assert tray_messages == []
+
+        # 3. Active session -> Minimize to Tray hides window and shows tray hint ONCE
+        choice["label"] = "Minimize to Tray (Keep Monitoring)"
+        ev_tray1 = QCloseEvent()
+        win.closeEvent(ev_tray1)
+        assert ev_tray1.isAccepted() is False
+        assert not win.isVisible()
+        assert "in tray" in win.tray_icon.toolTip().lower()
+        assert len(tray_messages) == 1
+
+        ev_tray2 = QCloseEvent()
+        win.closeEvent(ev_tray2)
+        assert ev_tray2.isAccepted() is False
+        assert len(tray_messages) == 1  # shown only once
+
+        # 4. Active session -> Stop Monitoring & Exit stops, sets _quitting, releases lock, accepts
+        choice["label"] = "Stop Monitoring & Exit"
+        ev_stop = QCloseEvent()
+        win.closeEvent(ev_stop)
+        assert ev_stop.isAccepted() is True
+        assert win._quitting is True
+        assert win.monitor.session_manager.current_session is None
+        assert len(released) == 2
+
+        # 5. _finalize_shutdown() still stops keypen and releases lock even if stop_monitoring() raises
+        win._shutdown_done = False
+        keypen_stopped = []
+        orig_stop = win.monitor.stop_monitoring
+        monkeypatch.setattr(win.monitor, "stop_monitoring", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+        monkeypatch.setattr(win, "_stop_keypen_script", lambda: keypen_stopped.append(True))
+        win._finalize_shutdown()
+        assert keypen_stopped == [True]
+        assert len(released) == 3
+        # Idempotent second call does nothing
+        win._finalize_shutdown()
+        assert len(released) == 3
+        monkeypatch.setattr(win.monitor, "stop_monitoring", orig_stop)
+    finally:
+        win.monitor.stop_monitoring()
+        db.close()

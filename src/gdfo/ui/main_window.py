@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, Qt, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices, QGuiApplication
+from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -46,7 +46,7 @@ from PySide6.QtWidgets import (
 from gdfo.adapters import get_os_adapter
 from gdfo.adapters.windows_startup import WindowsStartupManager
 from gdfo.core.config import AppConfig
-from gdfo.core.paths import get_persistent_data_dir, is_frozen
+from gdfo.core.paths import get_persistent_data_dir, get_resource_path, is_frozen
 from gdfo.core.security import SecurityPrivacyManager
 from gdfo.db.database import ForensicsDatabase
 from gdfo.monitoring.keyboard_layout import FilteredKeyboardAnalytics, format_function_layer_display, key_group_for_id, query_filtered_keyboard_analytics
@@ -137,6 +137,8 @@ class ForensicsMainWindow(QMainWindow):
             on_project_activity=self._on_activity,
         )
         self._quitting: bool = False
+        self._shutdown_done: bool = False
+        self._tray_hint_shown: bool = False
         self._keypen_proc: subprocess.Popen | None = None
         self._keypen_listener: object | None = None
         self._sidebar_collapsed: bool = False
@@ -278,7 +280,14 @@ class ForensicsMainWindow(QMainWindow):
 
     def _setup_tray(self) -> None:
         self.tray_icon = QSystemTrayIcon(self)
-        icon = self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
+        icon_path = get_resource_path("assets/gdfo.ico")
+        icon = QIcon(str(icon_path)) if icon_path.exists() else QIcon()
+        if icon.isNull():
+            logger.warning(
+                "Tray icon resource missing or invalid at %s; falling back to built-in Qt icon.",
+                icon_path,
+            )
+            icon = self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
         self.tray_icon.setIcon(icon)
         self.tray_icon.setToolTip("GDFO — Global Digital Forensics & Observation — Idle")
 
@@ -826,6 +835,7 @@ class ForensicsMainWindow(QMainWindow):
 
     # -------------------- ACTIONS --------------------
     def _start_monitoring(self) -> None:
+        self._shutdown_done = False
         self.config.keyboard_consent_granted = True
         self.config.global_keyboard_monitoring_enabled = True
         self.security.set_keyboard_consent(True)
@@ -1088,7 +1098,11 @@ class ForensicsMainWindow(QMainWindow):
         if state == "ACTIVE" and self.monitor.keyboard.is_running and not self.monitor.keyboard.is_paused:
             status_txt = "MONITORING: ACTIVE (FULL KEYBOARD)"
             status_css = "padding: 4px 10px; border-radius: 4px; background-color: #102A1D; color: #86EFAC; font-weight: bold;"
-            tray_tip = "GDFO — MONITORING ACTIVE (Full Keyboard Metadata)"
+            tray_tip = (
+                "GDFO — MONITORING ACTIVE (in tray — right-click to Quit)"
+                if not self.isVisible()
+                else "GDFO — MONITORING ACTIVE (Full Keyboard Metadata)"
+            )
         elif state == "PAUSED":
             status_txt = "MONITORING: PAUSED"
             status_css = "padding: 4px 10px; border-radius: 4px; background-color: #2A2410; color: #FDE047; font-weight: bold;"
@@ -1100,6 +1114,7 @@ class ForensicsMainWindow(QMainWindow):
         if self.session_status_lbl.text() != status_txt:
             self.session_status_lbl.setText(status_txt)
             self.session_status_lbl.setStyleSheet(status_css)
+        if self.tray_icon is not None and self.tray_icon.toolTip() != tray_tip:
             self.tray_icon.setToolTip(tray_tip)
         self.start_btn.setEnabled(ctx is None)
         self.stop_btn.setEnabled(ctx is not None)
@@ -1473,29 +1488,83 @@ class ForensicsMainWindow(QMainWindow):
         except Exception:
             logger.debug("Could not persist window geometry", exc_info=True)
 
-    def _quit_application(self) -> None:
-        self._quitting = True
-        self._save_window_geometry()
+    @staticmethod
+    def _release_instance_lock() -> None:
         try:
             from gdfo.main import _release_pid_lockfile
 
             _release_pid_lockfile()
         except Exception:
             pass
+
+    def _finalize_shutdown(self) -> None:
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
+        try:
+            self.monitor.stop_monitoring()
+        except Exception:
+            logger.exception("Error stopping monitor during shutdown")
+        finally:
+            try:
+                self._stop_keypen_script()
+            except Exception:
+                logger.exception("Error stopping keypen during shutdown")
+            finally:
+                self._release_instance_lock()
+
+    def _quit_application(self) -> None:
+        self._quitting = True
+        self._save_window_geometry()
+        self._finalize_shutdown()
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.hide()
+                self.tray_icon.deleteLater()
+            except Exception:
+                pass
+            self.tray_icon = None  # type: ignore[assignment]
         self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._save_window_geometry()
         if not self._quitting and self.monitor.session_manager.current_session is not None:
-            self.hide()
+            msg = QMessageBox(self)
+            msg.setWindowTitle("Monitoring Active")
+            msg.setIcon(QMessageBox.Icon.Question)
+            msg.setText(
+                "GDFO monitoring is currently active.\n\n"
+                "Do you want to stop monitoring and exit, or minimize GDFO to the system tray?"
+            )
+            stop_btn = msg.addButton("Stop Monitoring & Exit", QMessageBox.ButtonRole.AcceptRole)
+            tray_btn = msg.addButton("Minimize to Tray (Keep Monitoring)", QMessageBox.ButtonRole.ActionRole)
+            msg.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+            msg.setDefaultButton(stop_btn)
+            msg.exec()
+            clicked = msg.clickedButton()
+            if clicked is stop_btn:
+                self._quitting = True
+                self._finalize_shutdown()
+                event.accept()
+                return
+            if clicked is tray_btn:
+                self.hide()
+                if self.tray_icon is not None:
+                    self.tray_icon.setToolTip("GDFO — MONITORING ACTIVE (in tray — right-click to Quit)")
+                    if not self._tray_hint_shown:
+                        self._tray_hint_shown = True
+                        self.tray_icon.showMessage(
+                            "GDFO is still running",
+                            "Monitoring is active in the system tray. Right-click the tray icon and choose Quit to stop.",
+                            QSystemTrayIcon.MessageIcon.Information,
+                            5000,
+                        )
+                event.ignore()
+                return
             event.ignore()
             return
-        self.monitor.stop_monitoring()
-        self._stop_keypen_script()
-        try:
-            from gdfo.main import _release_pid_lockfile
-
-            _release_pid_lockfile()
-        except Exception:
-            pass
+        self._finalize_shutdown()
         event.accept()
