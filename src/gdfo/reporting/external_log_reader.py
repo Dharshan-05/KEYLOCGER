@@ -22,7 +22,7 @@ _PYNPUT_KEY_NAMES = (
 _SPECIAL_KEY_RE = re.compile(rf"Key\.(?:{_PYNPUT_KEY_NAMES}|[a-z0-9_]+?(?=Key\.|[^a-z0-9_]|$))")
 
 # Bracket tokens written by the updated keypen.py
-_CNTRL_TOKEN_RE = re.compile(r"\[cntrl\+([CVX])\]", re.IGNORECASE)
+_CNTRL_TOKEN_RE = re.compile(r"\[cntrl\+(Shift\+[A-Z]|[A-Z])\]", re.IGNORECASE)
 _FN_TOKEN_RE = re.compile(r"\[fn\+(F(?:1[0-2]|[1-9]))\]", re.IGNORECASE)
 _MARKER_TOKEN_RE = re.compile(
     r"\[(BACKSPACE|ENTER|SHIFT|ALT|CTRL|SPACE|TAB|ESC|UP|DOWN|LEFT|RIGHT)\]",
@@ -194,7 +194,8 @@ def load_external_keylogger_log(
     special_counts = dict(Counter(_SPECIAL_KEY_RE.findall(text)).most_common())
 
     for m in _CNTRL_TOKEN_RE.findall(text):
-        k = f"cntrl+{m.upper()}"
+        norm = "+".join(p.capitalize() if p.lower() == "shift" else p.upper() for p in m.split("+"))
+        k = f"cntrl+{norm}"
         special_counts[k] = special_counts.get(k, 0) + 1
 
     for m in _FN_TOKEN_RE.findall(text):
@@ -204,6 +205,8 @@ def load_external_keylogger_log(
     for m in _MARKER_TOKEN_RE.findall(text):
         k = m.upper()
         special_counts[k] = special_counts.get(k, 0) + 1
+
+    special_counts = dict(sorted(special_counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
     raw_lines = [ln.rstrip("\r\n") for ln in text.splitlines() if ln.strip()]
 

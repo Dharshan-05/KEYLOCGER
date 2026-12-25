@@ -297,11 +297,6 @@ class ForensicsMainWindow(QMainWindow):
             self.stack.setCurrentIndex(idx)
             self.refresh_all_views()
 
-    def _on_global_kb_toggled(self, checked: bool) -> None:
-        self.config.global_keyboard_monitoring_enabled = checked
-        if not checked and self.monitor.keyboard.is_running:
-            self.monitor.keyboard.stop()
-
     def _jump_to_app_history(self, exe_name: str) -> None:
         idx = NAV_ITEMS.index("Application Activity")
         self.nav_list.setCurrentRow(idx)
@@ -424,23 +419,12 @@ class ForensicsMainWindow(QMainWindow):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setSpacing(10)
-        flush_btn = QPushButton("Flush Live Stats Now")
-        flush_btn.setObjectName("PrimaryBtn")
-        flush_btn.clicked.connect(self._flush_kb_now)
         layout.addWidget(
             self._make_page_header(
-                "Keyboard Analytics (Consent-Based, Aggregate Only)",
+                "Keyboard Analytics (Aggregate Only)",
                 "Raw typed text, passwords, clipboard contents, and keystroke sequences are NEVER captured.",
-                [flush_btn],
             )
         )
-
-        self.global_kb_enabled_chk = QCheckBox(
-            "Global Keyboard Monitoring Enabled (Aggregate Metadata Only — Independent of Per-App Permissions)"
-        )
-        self.global_kb_enabled_chk.setChecked(self.config.global_keyboard_monitoring_enabled)
-        self.global_kb_enabled_chk.toggled.connect(self._on_global_kb_toggled)
-        layout.addWidget(self.global_kb_enabled_chk)
 
         self.kb_banner = QLabel("SYSTEM-WIDE KEYBOARD TRACKING STOPPED")
         self.kb_banner.setStyleSheet("padding: 8px 12px; background-color: #2A1215; border: 1px solid #B91C1C; border-radius: 6px; font-weight: 700; color: #FCA5A5;")
@@ -871,11 +855,6 @@ class ForensicsMainWindow(QMainWindow):
                     except OSError:
                         pass
             self.refresh_all_views()
-
-    def _flush_kb_now(self) -> None:
-        ctx = self.monitor.session_manager.current_session
-        self.monitor.keyboard.flush(project_id="GLOBAL", session_id=ctx.session_id if ctx else None)
-        self.refresh_all_views()
 
     def _recover_sessions(self) -> None:
         rec = self.monitor.session_manager.recover_interrupted_sessions()

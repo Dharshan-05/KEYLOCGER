@@ -75,6 +75,7 @@ def test_keypen_simulated_session_and_edge_cases(tmp_path, monkeypatch):
     monkeypatch.setattr(keypen_mod.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(keypen_mod, "_active_listener", None)
     monkeypatch.setattr(keypen_mod, "_active_log_path", None)
+    monkeypatch.setattr(keypen_mod, "_get_windows_lock_states", lambda: (False, False))
 
     def _run_case(name: str, events: list, step: float = 0.05) -> tuple[str, str]:
         log_path = tmp_path / f"{name}.txt"
@@ -224,6 +225,7 @@ def test_printable_repeat_guard_only_blocks_rapid_duplicates(tmp_path, monkeypat
     monkeypatch.setattr(keypen_mod.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(keypen_mod, "_active_listener", None)
     monkeypatch.setattr(keypen_mod, "_active_log_path", None)
+    monkeypatch.setattr(keypen_mod, "_get_windows_lock_states", lambda: (False, False))
 
     log_path = tmp_path / "repeat.txt"
     listener = keypen_mod.start_keypen_listener(log_path)
@@ -264,6 +266,7 @@ def test_e2e_keypen_to_pdf_md_txt_json_and_toc(tmp_path, monkeypatch):
     monkeypatch.setattr(keypen_mod.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(keypen_mod, "_active_listener", None)
     monkeypatch.setattr(keypen_mod, "_active_log_path", None)
+    monkeypatch.setattr(keypen_mod, "_get_windows_lock_states", lambda: (False, False))
 
     log_file = tmp_path / "log.txt"
     listener = keypen_mod.start_keypen_listener(log_file)
@@ -409,3 +412,114 @@ def test_stress_15000_chars_no_spaces_paginates_without_clipping(tmp_path):
     assert tail_marker in ext_json["preview_lines"][0]
     assert tail_marker in md_text
     assert tail_marker in txt_text
+
+
+def test_ctrl_a_to_z_undo_redo_across_log_analytics_and_report(tmp_path, monkeypatch):
+    from gdfo.adapters.base import ActiveWindowInfo, BaseOSAdapter, PlatformCapabilities
+    from gdfo.core.security import SecurityPrivacyManager
+    from gdfo.monitoring.keyboard_analytics import KeyboardAnalyticsCollector
+
+    class _Win(BaseOSAdapter):
+        def get_capabilities(self):
+            return PlatformCapabilities("Windows", "11", True, True, True, True, False)
+
+        def get_active_window(self):
+            return ActiveWindowInfo("Code.exe", "editor.py", 1)
+
+        def get_idle_seconds(self):
+            return 0.0
+
+    # 1. keypen.py: Ctrl+A..Z control codes, Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z, and VK fallback
+    created: list[_FakeListener] = []
+    clock = [700.0]
+    monkeypatch.setattr(keypen_mod, "Listener", _make_fake_listener_factory(created))
+    monkeypatch.setattr(keypen_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(keypen_mod, "_active_listener", None)
+    monkeypatch.setattr(keypen_mod, "_active_log_path", None)
+
+    log_file = tmp_path / "ctrl_all.txt"
+    listener = keypen_mod.start_keypen_listener(log_file)
+    ctrl_bytes = [
+        ("\x01", "A"), ("\x02", "B"), ("\x03", "C"), ("\x04", "D"), ("\x05", "E"),
+        ("\x06", "F"), ("\x07", "G"), ("\x0b", "K"), ("\x0c", "L"), ("\x0e", "N"),
+        ("\x0f", "O"), ("\x10", "P"), ("\x11", "Q"), ("\x12", "R"), ("\x13", "S"),
+        ("\x14", "T"), ("\x15", "U"), ("\x16", "V"), ("\x17", "W"), ("\x18", "X"),
+        ("\x19", "Y"), ("\x1a", "Z"),
+    ]
+    events = []
+    for ch, _ in ctrl_bytes:
+        events += [("press", Key.ctrl_l), ("press", KeyCode.from_char(ch)), ("release", Key.ctrl_l)]
+    # Ctrl+Shift+Z (both control char and vk-only form) + Ctrl+H via vk
+    events += [
+        ("press", Key.ctrl_l),
+        ("press", Key.shift_l),
+        ("press", KeyCode.from_char("\x1a")),
+        ("release", Key.shift_l),
+        ("release", Key.ctrl_l),
+        ("press", Key.ctrl_l),
+        ("press", Key.shift_l),
+        ("press", KeyCode(vk=0x5A, char=None)),
+        ("release", Key.shift_l),
+        ("release", Key.ctrl_l),
+        ("press", Key.ctrl_l),
+        ("press", KeyCode(vk=0x48, char=None)),
+        ("release", Key.ctrl_l),
+    ]
+    _press_seq(listener, events, clock, step=0.05)
+    listener.stop()
+
+    raw = log_file.read_text(encoding="utf-8")
+    for _, letter in ctrl_bytes:
+        assert f"[cntrl+{letter}]" in raw
+    assert "[cntrl+Shift+Z]" in raw
+    assert "[cntrl+H]" in raw
+
+    summary = load_external_keylogger_log(log_file)
+    assert summary is not None
+    assert summary.special_key_counts["cntrl+Z"] == 1
+    assert summary.special_key_counts["cntrl+Y"] == 1
+    assert summary.special_key_counts["cntrl+Shift+Z"] == 2
+    assert summary.special_key_counts["cntrl+A"] == 1
+    assert summary.special_key_counts["cntrl+H"] == 1
+    assert "[cntrl+Z]" in summary.reconstructed_text
+    assert "[cntrl+Y]" in summary.reconstructed_text
+    assert "[cntrl+Shift+Z]" in summary.reconstructed_text
+
+    # 2. keyboard_analytics.py: UNDO, REDO (Ctrl+Y & Ctrl+Shift+Z), SELECT_ALL, SAVE
+    db = ForensicsDatabase(tmp_path / "ctrl_report.db")
+    sec = SecurityPrivacyManager()
+    sec.set_keyboard_consent(True)
+    kb = KeyboardAnalyticsCollector(db, sec, _Win(), enable_os_hook=False)
+    kb.start()
+    t = 10.0
+    for vk, with_shift in [(0x5A, False), (0x59, False), (0x5A, True), (0x41, False), (0x53, False)]:
+        kb.record_key_event(0x11, True, "Code.exe", monotonic_now=t); t += 0.01
+        if with_shift:
+            kb.record_key_event(0x10, True, "Code.exe", monotonic_now=t); t += 0.01
+        kb.record_key_event(vk, True, "Code.exe", monotonic_now=t); t += 0.02
+        kb.record_key_event(vk, False, "Code.exe", monotonic_now=t); t += 0.01
+        if with_shift:
+            kb.record_key_event(0x10, False, "Code.exe", monotonic_now=t); t += 0.01
+        kb.record_key_event(0x11, False, "Code.exe", monotonic_now=t); t += 0.05
+    kb.flush("GLOBAL", None)
+    kb.stop()
+
+    result = ConsolidatedPDFGenerator(db).generate_report(
+        output_dir=tmp_path / "reports",
+        external_log_path=log_file,
+    )
+    db.close()
+
+    md_text = result.markdown_path.read_text(encoding="utf-8")
+    assert "| UNDO | 1 |" in md_text
+    assert "| REDO | 2 |" in md_text
+    assert "| SELECT_ALL | 1 |" in md_text
+    assert "| SAVE | 1 |" in md_text
+
+    # Section 12 in PDF must NOT truncate Special Key Tokens at 12 items
+    pdf_text = "\n".join(_extract_pdf_pages(result.pdf_path))
+    assert "cntrl+Z=1" in pdf_text
+    assert "cntrl+Y=1" in pdf_text
+    assert "cntrl+Shift+Z=2" in pdf_text
+    assert "cntrl+A=1" in pdf_text
+    assert "cntrl+W=1" in pdf_text

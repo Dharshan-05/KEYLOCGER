@@ -183,6 +183,9 @@ def test_settings_discovers_all_running_and_observed_apps(tmp_path: Path) -> Non
         assert not hasattr(win, "set_auto_start_mon_chk")
         assert not hasattr(win, "consent_chk")
         assert not hasattr(win, "_on_consent_toggled")
+        assert not hasattr(win, "global_kb_enabled_chk")
+        assert not hasattr(win, "_on_global_kb_toggled")
+        assert not hasattr(win, "_flush_kb_now")
     finally:
         win.close()
 
