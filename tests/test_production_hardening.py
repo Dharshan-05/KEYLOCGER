@@ -95,16 +95,18 @@ def test_single_instance_mutex_blocks_second_instance(monkeypatch, tmp_path):
     assert qt_dialogs == []
     assert msgbox_calls == [(0, "GDFO is already running.", "GDFO", 0x00000040)]
 
-    # 2. Normal handle + err 0 -> returns True and stores handle globally
+    # 2. Normal handle + err 0 -> returns True immediately WITHOUT consulting gdfo.lock
+    lock_file = tmp_path / "gdfo.lock"
+    lock_file.write_text('{"pid": 424242, "timestamp_utc": "2026-12-25T00:00:00+00:00"}', encoding="utf-8")
     fake_k32_ok = SimpleNamespace(
         CreateMutexW=_FakeFn(lambda _s, _o, name: (seen_mutex_names.append(name) or 54321)),
         CloseHandle=_FakeFn(lambda h: closed_handles.append(h) or True),
     )
     monkeypatch.setattr(main_mod.ctypes, "WinDLL", lambda *_a, **_kw: fake_k32_ok)
     monkeypatch.setattr(main_mod.ctypes, "get_last_error", lambda: 0)
+    monkeypatch.setattr(main_mod, "_is_gdfo_pid_alive", lambda pid: pid == 424242)
     assert main_mod._acquire_single_instance() is True
     assert main_mod._INSTANCE_MUTEX_HANDLE == 54321
-    main_mod._release_pid_lockfile()
 
     # 3. CreateMutexW returns 0 with err != 183 -> falls back to PID lockfile safely
     fake_k32_fail = SimpleNamespace(
@@ -113,18 +115,54 @@ def test_single_instance_mutex_blocks_second_instance(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(main_mod.ctypes, "WinDLL", lambda *_a, **_kw: fake_k32_fail)
     monkeypatch.setattr(main_mod.ctypes, "get_last_error", lambda: 5)
-    lock_file = tmp_path / "gdfo.lock"
-    # Stale lockfile with dead PID must NOT block startup and gets overwritten
-    lock_file.write_text("99999999", encoding="utf-8")
-    monkeypatch.setattr(main_mod, "_pid_is_alive", lambda pid: pid != 99999999 and pid == 424242)
-    assert main_mod._acquire_single_instance() is True
-    assert lock_file.read_text(encoding="utf-8").strip() == str(main_mod.os.getpid())
+    monkeypatch.setattr(main_mod.time, "sleep", lambda _s: None)
 
-    # Live PID in lockfile blocks fallback startup
-    lock_file.write_text("424242", encoding="utf-8")
+    # 3a. Stale lockfile with dead PID must NOT block startup and gets overwritten with JSON
+    lock_file.write_text("99999999", encoding="utf-8")
+    assert main_mod._acquire_single_instance() is True
+    parsed_pid, parsed_ts = main_mod._parse_lockfile(lock_file)
+    assert parsed_pid == main_mod.os.getpid()
+    assert parsed_ts is not None
+
+    # 3b. PID belonging to an unrelated process (e.g. notepad.exe) treated as stale
+    import psutil
+
+    class _FakeProc:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def is_running(self):
+            return True
+
+        def name(self):
+            return "notepad.exe"
+
+    monkeypatch.undo()
+    monkeypatch.setattr(main_mod.sys, "platform", "win32")
+    monkeypatch.setattr(main_mod, "get_persistent_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(main_mod.ctypes, "WinDLL", lambda *_a, **_kw: fake_k32_fail)
+    monkeypatch.setattr(main_mod.ctypes, "get_last_error", lambda: 5)
+    monkeypatch.setattr(main_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(psutil, "Process", _FakeProc)
+    lock_file.write_text('{"pid": 555555, "timestamp_utc": "2020-01-01T00:00:00+00:00"}', encoding="utf-8")
+    assert main_mod._acquire_single_instance() is True
+
+    # 3c. Live GDFO PID blocks fallback startup
+    monkeypatch.setattr(main_mod, "_is_gdfo_pid_alive", lambda pid: pid == 424242)
+    lock_file.write_text(
+        '{"pid": 424242, "timestamp_utc": "' + datetime.now(timezone.utc).isoformat() + '"}',
+        encoding="utf-8",
+    )
     assert main_mod._acquire_single_instance() is False
-    lock_file.unlink(missing_ok=True)
-    main_mod._INSTANCE_LOCK_PATH = None
+
+    # 3d. _release_pid_lockfile removes lockfile owned by this process
+    lock_file.write_text(
+        '{"pid": ' + str(main_mod.os.getpid()) + ', "timestamp_utc": "' + datetime.now(timezone.utc).isoformat() + '"}',
+        encoding="utf-8",
+    )
+    main_mod._INSTANCE_LOCK_PATH = lock_file
+    main_mod._release_pid_lockfile()
+    assert not lock_file.exists()
 
     # 4. --headless-check must NOT acquire the mutex
     calls_before = len(seen_mutex_names)

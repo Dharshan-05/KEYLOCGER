@@ -6,16 +6,19 @@ import argparse
 import atexit
 import ctypes
 from ctypes import wintypes
+from datetime import datetime, timezone
+import json
 import os
 import platform
 import signal
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 from gdfo.core.config import AppConfig
 from gdfo.core.logging_setup import setup_logging
-from gdfo.core.paths import get_persistent_data_dir, get_resource_path
+from gdfo.core.paths import get_persistent_data_dir, get_resource_path, is_frozen
 from gdfo.db.database import ForensicsDatabase
 from gdfo.monitoring.session_manager import SessionManager
 
@@ -23,6 +26,9 @@ _INSTANCE_MUTEX_HANDLE: Any = None
 _INSTANCE_LOCK_PATH: Path | None = None
 _ERROR_ALREADY_EXISTS = 183
 _SINGLE_INSTANCE_MUTEX_NAME = "Local\\GDFO_SINGLE_INSTANCE"
+_LOCK_EXPIRY_SECONDS = 24 * 3600
+_LOCK_RETRY_ATTEMPTS = 5
+_LOCK_RETRY_SLEEP_SECONDS = 0.2
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -32,7 +38,7 @@ def _pid_is_alive(pid: int) -> bool:
     try:
         import psutil
 
-        return bool(psutil.pid_exists(pid))
+        return bool(psutil.Process(pid).is_running())
     except Exception:
         if sys.platform == "win32":
             try:
@@ -51,6 +57,72 @@ def _pid_is_alive(pid: int) -> bool:
             return False
 
 
+def _is_gdfo_pid_alive(pid: int) -> bool:
+    """Return True only if pid is running AND belongs to GDFO (or Python in dev mode)."""
+    if pid <= 0:
+        return False
+    try:
+        import psutil
+
+        try:
+            proc = psutil.Process(pid)
+            if not proc.is_running():
+                return False
+            pname = (proc.name() or "").lower()
+        except psutil.NoSuchProcess:
+            return False
+        except psutil.AccessDenied:
+            return _pid_is_alive(pid)
+        expected = ("gdfo",) if is_frozen() else ("gdfo", "python")
+        return any(tok in pname for tok in expected)
+    except Exception:
+        return _pid_is_alive(pid)
+
+
+def _parse_lockfile(lock_path: Path) -> tuple[int | None, datetime | None]:
+    """Parse JSON {'pid', 'timestamp_utc'} or legacy plain-int lockfile."""
+    raw = lock_path.read_text(encoding="utf-8").strip()
+    if not raw:
+        return None, None
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            pid_val = int(data["pid"]) if data.get("pid") is not None else None
+            ts_val = None
+            ts_raw = data.get("timestamp_utc")
+            if isinstance(ts_raw, str) and ts_raw:
+                ts_val = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+                if ts_val.tzinfo is None:
+                    ts_val = ts_val.replace(tzinfo=timezone.utc)
+            return pid_val, ts_val
+    except (ValueError, KeyError, TypeError):
+        pass
+    try:
+        return int(raw), None
+    except ValueError:
+        return None, None
+
+
+def _write_lockfile(lock_path: Path) -> None:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "pid": os.getpid(),
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    lock_path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _refresh_pid_lockfile() -> None:
+    """Refresh timestamp in the active PID lockfile (no-op if using mutex only)."""
+    lp = _INSTANCE_LOCK_PATH
+    if lp is None:
+        return
+    try:
+        _write_lockfile(lp)
+    except OSError:
+        pass
+
+
 def _release_pid_lockfile() -> None:
     """Remove the PID lockfile owned by this process on clean exit."""
     global _INSTANCE_LOCK_PATH
@@ -58,28 +130,43 @@ def _release_pid_lockfile() -> None:
     if lp is None:
         return
     try:
-        if lp.exists() and lp.read_text(encoding="utf-8").strip() == str(os.getpid()):
-            lp.unlink()
+        if lp.exists():
+            owner_pid, _ = _parse_lockfile(lp)
+            if owner_pid is None or owner_pid == os.getpid():
+                lp.unlink()
     except OSError:
         pass
     _INSTANCE_LOCK_PATH = None
 
 
 def _acquire_pid_lockfile() -> bool:
-    """Acquire or refresh a PID lockfile; overwrite stale entries and allow on inconclusive IO errors."""
+    """Acquire or refresh a PID lockfile; overwrite stale/unrelated/expired entries."""
     global _INSTANCE_LOCK_PATH
     lock_path = get_persistent_data_dir() / "gdfo.lock"
     if lock_path.exists():
         try:
-            existing_pid = int(lock_path.read_text(encoding="utf-8").strip())
-            if existing_pid != os.getpid() and _pid_is_alive(existing_pid):
+            existing_pid, existing_ts = _parse_lockfile(lock_path)
+        except OSError:
+            existing_pid, existing_ts = None, None
+        is_expired = (
+            existing_ts is not None
+            and (datetime.now(timezone.utc) - existing_ts).total_seconds() > _LOCK_EXPIRY_SECONDS
+        )
+        if existing_pid is not None and existing_pid != os.getpid():
+            alive = False
+            for attempt in range(_LOCK_RETRY_ATTEMPTS):
+                if not _is_gdfo_pid_alive(existing_pid):
+                    alive = False
+                    break
+                alive = True
+                if attempt + 1 < _LOCK_RETRY_ATTEMPTS:
+                    time.sleep(_LOCK_RETRY_SLEEP_SECONDS)
+            if alive and not is_expired:
                 return False
-        except (ValueError, OSError):
-            # Stale or unreadable lockfile: overwrite safely.
-            pass
+            if alive and is_expired and _is_gdfo_pid_alive(existing_pid):
+                return False
     try:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path.write_text(str(os.getpid()), encoding="utf-8")
+        _write_lockfile(lock_path)
         _INSTANCE_LOCK_PATH = lock_path
         atexit.register(_release_pid_lockfile)
     except OSError:
@@ -89,7 +176,7 @@ def _acquire_pid_lockfile() -> bool:
 
 
 def _acquire_single_instance() -> bool:
-    """Acquire a Local Win32 mutex (with PID lockfile fallback) or POSIX PID lockfile."""
+    """Try Local Win32 mutex first; fall back to PID lockfile only if mutex creation fails."""
     global _INSTANCE_MUTEX_HANDLE
     if sys.platform == "win32":
         try:
@@ -108,9 +195,6 @@ def _acquire_single_instance() -> bool:
             if not handle:
                 # Unexpected CreateMutexW failure: fall back to PID lockfile.
                 return _acquire_pid_lockfile()
-            if not _acquire_pid_lockfile():
-                kernel32.CloseHandle(handle)
-                return False
             _INSTANCE_MUTEX_HANDLE = handle
             return True
         except Exception:
@@ -234,6 +318,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if db is not None:
             db.close()
+        _release_pid_lockfile()
 
 
 if __name__ == "__main__":

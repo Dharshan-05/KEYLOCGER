@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, Qt, QTimer, QUrl
@@ -141,6 +142,7 @@ class ForensicsMainWindow(QMainWindow):
         self._sidebar_collapsed: bool = False
         self._sidebar_user_override: bool | None = None
         self._current_breakpoint: str = ""
+        self._last_lock_refresh_mono: float = time.monotonic()
 
         self.setWindowTitle("GDFO — Global Digital Forensics & Observation")
         self.setMinimumSize(900, 600)
@@ -1072,6 +1074,15 @@ class ForensicsMainWindow(QMainWindow):
 
     # -------------------- LIVE REFRESH --------------------
     def _refresh_live_views(self) -> None:
+        now_m = time.monotonic()
+        if now_m - self._last_lock_refresh_mono >= 300.0:
+            self._last_lock_refresh_mono = now_m
+            try:
+                from gdfo.main import _refresh_pid_lockfile
+
+                _refresh_pid_lockfile()
+            except Exception:
+                pass
         ctx = self.monitor.session_manager.current_session
         state = ctx.state.value if ctx else "IDLE"
         if state == "ACTIVE" and self.monitor.keyboard.is_running and not self.monitor.keyboard.is_paused:
@@ -1465,6 +1476,12 @@ class ForensicsMainWindow(QMainWindow):
     def _quit_application(self) -> None:
         self._quitting = True
         self._save_window_geometry()
+        try:
+            from gdfo.main import _release_pid_lockfile
+
+            _release_pid_lockfile()
+        except Exception:
+            pass
         self.close()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
@@ -1475,4 +1492,10 @@ class ForensicsMainWindow(QMainWindow):
             return
         self.monitor.stop_monitoring()
         self._stop_keypen_script()
+        try:
+            from gdfo.main import _release_pid_lockfile
+
+            _release_pid_lockfile()
+        except Exception:
+            pass
         event.accept()
