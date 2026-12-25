@@ -318,3 +318,86 @@ def test_default_config_is_clean_and_save_settings_uses_user_config(tmp_path, mo
     assert merged.idle_threshold_seconds == 420
     assert merged.auto_start_monitoring_on_launch is False
     assert merged.external_keylogger_log_path is None
+
+
+def test_temp_uninstaller_filter_speed_metrics_and_held_repeat(tmp_path):
+    import os
+    from PySide6.QtPdf import QPdfDocument
+    from gdfo.monitoring.app_access_manager import ApplicationAccessManager, _is_temp_or_uninstaller
+    from gdfo.monitoring.session_manager import SessionManager
+
+    # 1. Temp/uninstaller helper filters expected artifacts
+    assert _is_temp_or_uninstaller("_unins.tmp", r"C:\Program Files\App\_unins.tmp") is True
+    assert _is_temp_or_uninstaller("unins000.exe", r"C:\Program Files\App\unins000.exe") is True
+    assert _is_temp_or_uninstaller("~tempfile.exe", r"C:\Apps\~tempfile.exe") is True
+    assert _is_temp_or_uninstaller("download.part", r"C:\Apps\download.part") is True
+    assert _is_temp_or_uninstaller("setup.exe", r"C:\Windows\Temp\setup.exe") is True
+    temp_root = os.environ.get("TEMP") or os.environ.get("TMP")
+    if temp_root:
+        assert _is_temp_or_uninstaller("installer.exe", str(tmp_path / "installer.exe")) is True
+    assert _is_temp_or_uninstaller("Code.exe", r"C:\Program Files\Microsoft VS Code\Code.exe") is False
+
+    # 2. Discovery rejects temp/uninstaller artifacts; Section 3 filters legacy DB rows
+    db = ForensicsDatabase(tmp_path / "sec3_sec6.db")
+    sec = SecurityPrivacyManager()
+    sec.set_keyboard_consent(True)
+    mgr = ApplicationAccessManager(db, sec)
+    assert mgr._upsert_discovered_app("unins", "_unins.tmp", r"C:\Apps\_unins.tmp") is None
+    assert mgr._upsert_discovered_app("tempapp", "helper.exe", r"C:\Windows\Temp\helper.exe") is None
+    mgr._upsert_discovered_app(
+        "Visual Studio Code",
+        "Code.exe",
+        r"C:\Program Files\Microsoft VS Code\Code.exe",
+        skip_temp_dir=False,
+    )
+    # Seed a legacy DB row directly to prove Section 3 filters existing rows too
+    db.execute(
+        """
+        INSERT INTO application_registry (
+            application_id, application_name, executable_name, executable_path,
+            publisher, file_identity, status, is_running, last_pid,
+            integration_capabilities_json, discovered_at, last_seen_at
+        ) VALUES ('APP-TMP-1', 'Unins', '_unins.tmp', 'C:\\Windows\\Temp\\_unins.tmp',
+                  'UNKNOWN', '', 'DISCOVERED', 0, NULL, '{}',
+                  '2026-12-25T00:00:00+00:00', '2026-12-25T00:00:00+00:00')
+        """
+    )
+
+    # 3. Auto-repeat > 0.6s without key-up increments repeat_events, NOT total_keys
+    sid = SessionManager(db).start_session("GLOBAL")
+    kb = KeyboardAnalyticsCollector(db, sec, _DummyWin(), enable_os_hook=False)
+    kb._active_session_id = sid
+    kb.start()
+    kb.record_key_event(0x41, True, "Code.exe", monotonic_now=1.0)
+    kb.record_key_event(0x41, True, "Code.exe", monotonic_now=1.9)  # >0.6s held repeat
+    kb.record_key_event(0x41, False, "Code.exe", monotonic_now=2.0)
+    kb.record_key_event(0x42, True, "Code.exe", monotonic_now=3.0)
+    kb.record_key_event(0x42, False, "Code.exe", monotonic_now=3.1)
+    live = kb.get_live_metrics()
+    assert live["total_keys"] == 2
+    assert live["repeat_events"] == 1
+    kb.stop(project_id="GLOBAL", session_id=sid)
+
+    result = ConsolidatedPDFGenerator(db).generate_report(output_dir=tmp_path / "reports")
+    db.close()
+
+    md_text = result.markdown_path.read_text(encoding="utf-8")
+    txt_text = result.txt_path.read_text(encoding="utf-8")
+    doc = QPdfDocument()
+    assert doc.load(str(result.pdf_path)) == QPdfDocument.Error.None_
+    pdf_text = "\n".join(doc.getAllText(i).text() for i in range(doc.pageCount()))
+    doc.close()
+
+    # Section 3 excludes legacy _unins.tmp
+    assert "_unins.tmp" not in txt_text
+    assert "_unins.tmp" not in pdf_text
+
+    # Section 6 displays all three speed metrics in PDF, MD, and TXT
+    for label in (
+        "Avg Window Speed",
+        "Active Typing Speed (Weighted)",
+        "Session Average Speed",
+    ):
+        assert label in pdf_text
+        assert label in md_text
+        assert label in txt_text

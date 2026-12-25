@@ -44,6 +44,7 @@ from gdfo.monitoring.keyboard_layout import (
     key_group_for_id,
     query_filtered_keyboard_analytics,
 )
+from gdfo.monitoring.app_access_manager import _is_temp_or_uninstaller
 from gdfo.reporting.external_log_reader import ExternalKeyloggerLogSummary, load_external_keylogger_log
 from gdfo.reporting.report_model import (
     EvidenceAvailability,
@@ -440,6 +441,12 @@ class ConsolidatedPDFGenerator:
         total_active_typing_sec = fa_kb.active_typing_seconds
         total_session_active_sec = round(sum(float(s["effective_active_seconds"]) for s in effective_sessions), 1)
         total_session_idle_sec = round(sum(float(s.get("idle_duration_seconds") or 0.0) for s in sessions), 1)
+        active_typing_kpm = (
+            total_keys / (total_active_typing_sec / 60.0) if total_active_typing_sec > 0 else 0.0
+        )
+        session_avg_kpm = (
+            total_keys / (total_session_active_sec / 60.0) if total_session_active_sec > 0 else 0.0
+        )
 
         agg_cats: dict[str, int] = {}
         agg_shortcuts: dict[str, int] = dict(fa_kb.shortcut_counts)
@@ -656,7 +663,15 @@ class ConsolidatedPDFGenerator:
         # 3. Monitoring Scope & System Environment (+ Application Discovery & Authorization Summary)
         roots_disp = ", ".join(watched_roots or []) or "None configured"
         try:
-            reg_apps = self.db.fetch_all("SELECT * FROM application_registry ORDER BY LOWER(application_name) ASC")
+            raw_reg_apps = self.db.fetch_all("SELECT * FROM application_registry ORDER BY LOWER(application_name) ASC")
+            reg_apps = [
+                ra
+                for ra in raw_reg_apps
+                if not _is_temp_or_uninstaller(
+                    str(ra.get("executable_name") or ""),
+                    str(ra.get("executable_path") or ""),
+                )
+            ]
             auth_hist = self.db.fetch_all(
                 """
                 SELECT e.*, r.executable_name FROM application_monitoring_events e
@@ -739,7 +754,8 @@ class ConsolidatedPDFGenerator:
             "System-Wide Keyboard Analytics",
             [
                 f"Availability: {availability['keyboard']} | Total Key Presses: {total_keys} | Distinct Physical Keys: {distinct_vk_count} | Auto-Repeat Ignored: {total_repeats} | Dropped Estimate: {total_dropped}",
-                f"Average Speed: {avg_kpm:.2f} keys/min | Active Typing: {total_active_typing_sec:.1f}s | Session Active: {total_session_active_sec:.1f}s | Idle: {total_session_idle_sec:.1f}s",
+                f"Avg Window Speed: {avg_kpm:.2f} keys/min | Active Typing Speed (Weighted): {active_typing_kpm:.2f} keys/min | Session Average Speed: {session_avg_kpm:.2f} keys/min",
+                f"Active Typing: {total_active_typing_sec:.1f}s | Session Active: {total_session_active_sec:.1f}s | Idle: {total_session_idle_sec:.1f}s",
             ],
             cat_rows,
             [293, 200],
@@ -879,7 +895,7 @@ class ConsolidatedPDFGenerator:
             if ext_log.sha256:
                 story.append(Paragraph(f"SHA-256: {_esc(ext_log.sha256)} | Modified (UTC): {_esc(ext_log.modified_utc)}", body_style))
             if ext_log.special_key_counts:
-                top_tokens = ", ".join(f"{k}={v}" for k, v in list(ext_log.special_key_counts.items())[:12])
+                top_tokens = ", ".join(f"{k}={v}" for k, v in ext_log.special_key_counts.items())
                 story.append(Paragraph(f"Special Key Tokens: {_esc(top_tokens)}", body_style))
             if ext_log.reconstructed_text:
                 story.append(Paragraph("<b>Reconstructed Typed Text (Backspaces Applied):</b>", body_style))
@@ -960,6 +976,8 @@ class ConsolidatedPDFGenerator:
                     distinct_vk_count=distinct_vk_count,
                     total_repeats=total_repeats,
                     avg_kpm=avg_kpm,
+                    active_typing_kpm=active_typing_kpm,
+                    session_avg_kpm=session_avg_kpm,
                     agg_heatmap=agg_heatmap,
                     agg_shortcuts=agg_shortcuts,
                     group_totals=group_totals,
@@ -1001,6 +1019,9 @@ class ConsolidatedPDFGenerator:
                 reconstructed_docs=reconstructed_docs,
                 timeline=timeline,
                 recon_res=recon_res,
+                avg_kpm=avg_kpm,
+                active_typing_kpm=active_typing_kpm,
+                session_avg_kpm=session_avg_kpm,
                 reg_apps=reg_apps,
                 auth_hist=auth_hist,
                 ext_log=ext_log,
@@ -1153,6 +1174,8 @@ class ConsolidatedPDFGenerator:
         distinct_vk_count: int,
         total_repeats: int,
         avg_kpm: float,
+        active_typing_kpm: float = 0.0,
+        session_avg_kpm: float = 0.0,
         agg_heatmap: dict[str, int],
         agg_shortcuts: dict[str, int],
         group_totals: dict[str, int],
@@ -1232,7 +1255,8 @@ class ConsolidatedPDFGenerator:
                 sess_lines,
                 "",
                 "## 3. System-Wide Keyboard Analytics",
-                f"- **Availability:** {availability['keyboard']} | **Total Key Presses:** {total_keys} | **Distinct Keys:** {distinct_vk_count} | **Auto-Repeat Ignored:** {total_repeats} | **Average KPM:** {avg_kpm:.2f}",
+                f"- **Availability:** {availability['keyboard']} | **Total Key Presses:** {total_keys} | **Distinct Keys:** {distinct_vk_count} | **Auto-Repeat Ignored:** {total_repeats}",
+                f"- **Avg Window Speed:** {avg_kpm:.2f} keys/min | **Active Typing Speed (Weighted):** {active_typing_kpm:.2f} keys/min | **Session Average Speed:** {session_avg_kpm:.2f} keys/min",
                 "### Keyboard Section Breakdown",
                 "| Section | Count |",
                 "| :--- | :--- |",
@@ -1324,6 +1348,9 @@ class ConsolidatedPDFGenerator:
         reconstructed_docs: list[tuple[str, str, bool, str]],
         timeline: list[Any],
         recon_res: Any,
+        avg_kpm: float = 0.0,
+        active_typing_kpm: float = 0.0,
+        session_avg_kpm: float = 0.0,
         reg_apps: list[dict[str, Any]] | None = None,
         auth_hist: list[dict[str, Any]] | None = None,
         ext_log: ExternalKeyloggerLogSummary | None = None,
@@ -1358,6 +1385,7 @@ class ConsolidatedPDFGenerator:
                 f"Generated UTC: {ts.utc_timestamp} | IST: {ts.ist_timestamp}",
                 f"Sessions: {len(effective_sessions)} | Keyboard Presses: {total_keys} | Apps: {len(seen_apps)} | Doc Text Events: {len(doc_text_events)}",
                 "KEYBOARD SECTION BREAKDOWN: " + ", ".join(f"{g}={group_totals.get(g, 0)}" for g in ("FUNCTION", "MAIN_TYPING", "NAVIGATION", "ARROWS", "NUMPAD", "MODIFIER", "UNKNOWN")),
+                f"TYPING SPEEDS: Avg Window Speed={avg_kpm:.2f} keys/min | Active Typing Speed (Weighted)={active_typing_kpm:.2f} keys/min | Session Average Speed={session_avg_kpm:.2f} keys/min",
                 "",
                 "\n".join(fn_txt_section),
                 "",

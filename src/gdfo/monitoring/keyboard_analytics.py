@@ -24,14 +24,32 @@ from gdfo.db.database import ForensicsDatabase
 from gdfo.monitoring.keyboard_layout import FN_TARGET_KEYS, detect_fn_hardware_capability
 
 SHORTCUT_MAP: dict[tuple[str, str], str] = {
-    ("CTRL", "C"): "COPY",
-    ("CTRL", "V"): "PASTE",
-    ("CTRL", "X"): "CUT",
-    ("CTRL", "S"): "SAVE",
-    ("CTRL", "Z"): "UNDO",
-    ("CTRL", "Y"): "REDO",
-    ("CTRL", "F"): "FIND",
+    ("CTRL", "A"): "SELECT_ALL",
     ("CTRL", "B"): "BUILD_RUN",
+    ("CTRL", "C"): "COPY",
+    ("CTRL", "D"): "DUPLICATE",
+    ("CTRL", "E"): "CTRL+E",
+    ("CTRL", "F"): "FIND",
+    ("CTRL", "G"): "GOTO",
+    ("CTRL", "H"): "REPLACE",
+    ("CTRL", "I"): "ITALIC",
+    ("CTRL", "J"): "CTRL+J",
+    ("CTRL", "K"): "CTRL+K",
+    ("CTRL", "L"): "CTRL+L",
+    ("CTRL", "M"): "CTRL+M",
+    ("CTRL", "N"): "NEW",
+    ("CTRL", "O"): "OPEN",
+    ("CTRL", "P"): "PRINT",
+    ("CTRL", "Q"): "CTRL+Q",
+    ("CTRL", "R"): "REFRESH",
+    ("CTRL", "S"): "SAVE",
+    ("CTRL", "T"): "NEW_TAB",
+    ("CTRL", "U"): "UNDERLINE",
+    ("CTRL", "V"): "PASTE",
+    ("CTRL", "W"): "CLOSE_TAB",
+    ("CTRL", "X"): "CUT",
+    ("CTRL", "Y"): "REDO",
+    ("CTRL", "Z"): "UNDO",
     ("CTRL", "/"): "COMMENT",
 }
 
@@ -928,7 +946,7 @@ class KeyboardAnalyticsCollector:
                     self._buckets[norm_app] = bucket
 
                 prev_down = self._pressed_mono.get(phys_key)
-                if prev_down is not None and (now_m - prev_down) <= 0.6:
+                if prev_down is not None:
                     # True OS auto-repeat while key is held: do not inflate distinct key-press total
                     is_repeat = True
                     bucket.repeat_events += 1
@@ -968,7 +986,10 @@ class KeyboardAnalyticsCollector:
                         self._session_shortcuts[fn_combo] += 1
 
                     if self._ctrl_down and category not in ("CTRL", "ALT", "SHIFT"):
-                        shortcut_cat = SHORTCUT_MAP.get(("CTRL", label), "OTHER_SHORTCUT")
+                        if self._shift_down and label == "Z":
+                            shortcut_cat = "REDO"
+                        else:
+                            shortcut_cat = SHORTCUT_MAP.get(("CTRL", label), "OTHER_SHORTCUT")
                         bucket.shortcut_counts[shortcut_cat] += 1
                         self._session_shortcuts[shortcut_cat] += 1
             else:

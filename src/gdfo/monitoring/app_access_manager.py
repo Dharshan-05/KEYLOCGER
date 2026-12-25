@@ -58,6 +58,29 @@ EXACT_TEXT_SUPPORTED_EXES: frozenset[str] = frozenset(
 )
 
 MAX_EXE_HASH_BYTES = 256 * 1024 * 1024  # 256 MB cap for executable SHA-256
+
+
+def _is_temp_or_uninstaller(
+    name: str,
+    path: str | None = None,
+    *,
+    check_temp_dir: bool = True,
+) -> bool:
+    """Return True for temporary, partial, or uninstaller artifacts excluded from discovery/reports."""
+    base = (Path(name).name if name else "").strip().lower()
+    if not base and path:
+        base = Path(path).name.strip().lower()
+    if base.startswith(("_unins", "unins", "~")) or base.endswith((".tmp", ".temp", ".part")):
+        return True
+    if check_temp_dir and path:
+        norm_p = str(path).replace("/", "\\").lower()
+        for env_var in ("TEMP", "TMP"):
+            temp_dir = (os.environ.get(env_var) or "").replace("/", "\\").lower().rstrip("\\")
+            if temp_dir and (norm_p == temp_dir or norm_p.startswith(temp_dir + "\\")):
+                return True
+        if "\\windows\\temp\\" in norm_p or norm_p.endswith("\\windows\\temp"):
+            return True
+    return False
 logger = logging.getLogger(__name__)
 
 
@@ -189,8 +212,12 @@ class ApplicationAccessManager:
         pid: int | None = None,
         publisher: str | None = None,
         file_identity: str | None = None,
+        *,
+        skip_temp_dir: bool = True,
     ) -> dict[str, Any] | None:
         if not exe_name or self._is_excluded(exe_name):
+            return None
+        if _is_temp_or_uninstaller(exe_name, exe_path, check_temp_dir=skip_temp_dir):
             return None
         canon_path = _canonical_exe_path(exe_path, exe_name)
         ts = now_bundle(include_monotonic=False).utc_timestamp
@@ -364,6 +391,7 @@ class ApplicationAccessManager:
             exe_path=str(resolved),
             is_running=False,
             pid=None,
+            skip_temp_dir=False,
         )
         if app is None:
             raise ValueError(f"Could not register executable: {resolved}")
@@ -414,7 +442,15 @@ class ApplicationAccessManager:
         rows = self.db.fetch_all(
             "SELECT * FROM application_registry ORDER BY is_running DESC, LOWER(application_name) ASC"
         )
-        return [self._hydrate_app(r) for r in rows]
+        return [
+            self._hydrate_app(r)
+            for r in rows
+            if not _is_temp_or_uninstaller(
+                str(r.get("executable_name") or ""),
+                str(r.get("executable_path") or ""),
+                check_temp_dir=False,
+            )
+        ]
 
     def set_permissions(
         self,
@@ -703,6 +739,7 @@ class ApplicationAccessManager:
                 exe_path=exe_path,
                 is_running=True,
                 pid=pid,
+                skip_temp_dir=(app is None),
             )
         if app is None:
             return None
