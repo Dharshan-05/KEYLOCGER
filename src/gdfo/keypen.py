@@ -154,8 +154,31 @@ def start_keypen_listener(log_path: Path | str = "log.txt") -> Listener:
 
     held_ctrls: set = set()  # tracks held Ctrl keys idempotently (Ctrl_L / Ctrl_R)
     held_shifts: set = set()  # tracks held Shift keys (for Ctrl+Shift+Z Redo)
+    held_cmds: set = set()  # tracks held Cmd/Super keys (macOS shortcut modifier)
+    held_alts: set = set()  # tracks held Alt keys (does not trigger [cntrl+...])
     last_printable: str | None = None
     last_printable_time = 0.0
+
+    def _key_tuple(*names: str) -> tuple:
+        return tuple(k for n in names if (k := getattr(Key, n, None)) is not None)
+
+    _cmd_keys = _key_tuple("cmd", "cmd_l", "cmd_r")
+    _ctrl_keys = _key_tuple("ctrl", "ctrl_l", "ctrl_r")
+    _alt_keys = _key_tuple("alt", "alt_l", "alt_r")
+    _shift_keys = _key_tuple("shift", "shift_l", "shift_r")
+
+    _posix_special_map = {
+        "Key.page_up": "[PGUP]",
+        "Key.page_down": "[PGDN]",
+        "Key.up": "[UP]",
+        "Key.down": "[DOWN]",
+        "Key.left": "[LEFT]",
+        "Key.right": "[RIGHT]",
+        "Key.home": "[HOME]",
+        "Key.end": "[END]",
+        "Key.delete": "[DELETE]",
+        "Key.insert": "[INSERT]",
+    }
 
     def _append(text: str, is_special: bool = False) -> None:
         safe = _RAW_DISALLOWED_CTRL_RE.sub(
@@ -197,8 +220,73 @@ def start_keypen_listener(log_path: Path | str = "log.txt") -> Listener:
         last_printable_time = now
         _append(text)
 
+    def _write_posix_event(key) -> None:
+        nonlocal last_printable
+
+        if key in _cmd_keys:
+            held_cmds.add(key)
+            return
+        if key in _ctrl_keys:
+            held_ctrls.add(key)
+            return
+        if key in _alt_keys:
+            held_alts.add(key)
+            return
+        if key in _shift_keys:
+            held_shifts.add(key)
+            return
+
+        if isinstance(key, KeyCode) and key.char:
+            shortcut_held = bool(held_cmds) if sys.platform == "darwin" else bool(held_ctrls)
+            if shortcut_held:
+                last_printable = None
+                _append(f"[cntrl+{key.char.upper()}]", is_special=True)
+                return
+            _append_printable(key.char)
+            return
+
+        letter = str(key).replace("'", "")
+
+        if letter == "Key.space":
+            last_printable = None
+            _append(" ")
+            return
+        if letter == "Key.enter":
+            last_printable = None
+            _append("\n")
+            return
+        if letter == "Key.tab":
+            last_printable = None
+            _append("\t")
+            return
+        if letter == "Key.backspace":
+            last_printable = None
+            _append("[BACKSPACE]", is_special=True)
+            return
+
+        if letter.startswith("Key.f") and letter[5:].isdigit():
+            n = int(letter[5:])
+            if 1 <= n <= 12:
+                last_printable = None
+                _append(f"[fn+F{n}]", is_special=True)
+                return
+
+        if letter in _posix_special_map:
+            last_printable = None
+            _append(_posix_special_map[letter], is_special=True)
+            return
+
+        if letter.startswith("Key."):
+            last_printable = None
+            _append(f"[{letter[4:].upper()}]", is_special=True)
+            return
+
     def write_to_file(key):
         nonlocal last_printable
+
+        if sys.platform != "win32":
+            _write_posix_event(key)
+            return
 
         if key in (Key.ctrl_l, Key.ctrl_r):
             held_ctrls.add(key)
@@ -328,6 +416,16 @@ def start_keypen_listener(log_path: Path | str = "log.txt") -> Listener:
         _append_printable(letter)
 
     def on_release(key):
+        if sys.platform != "win32":
+            if key in _cmd_keys:
+                held_cmds.discard(key)
+            elif key in _ctrl_keys:
+                held_ctrls.discard(key)
+            elif key in _alt_keys:
+                held_alts.discard(key)
+            elif key in _shift_keys:
+                held_shifts.discard(key)
+            return
         if key in (Key.ctrl_l, Key.ctrl_r):
             held_ctrls.discard(key)
         elif key in (Key.shift, Key.shift_l, Key.shift_r):

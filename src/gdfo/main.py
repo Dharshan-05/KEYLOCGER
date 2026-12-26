@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import atexit
 import ctypes
-from ctypes import wintypes
 from datetime import datetime, timezone
 import json
 import os
@@ -180,6 +179,8 @@ def _acquire_single_instance() -> bool:
     global _INSTANCE_MUTEX_HANDLE
     if sys.platform == "win32":
         try:
+            from ctypes import wintypes
+
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
             kernel32.CreateMutexW.restype = wintypes.HANDLE
@@ -204,7 +205,7 @@ def _acquire_single_instance() -> bool:
 
 
 def _set_windows_app_id() -> None:
-    if platform.system().lower() == "windows":
+    if sys.platform == "win32":
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("GDFO.DigitalForensics.App.0.2")
         except Exception:
@@ -261,7 +262,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--minimized", action="store_true", help="Start minimized to system tray")
     args = parser.parse_args(argv)
 
-    _set_windows_app_id()
+    if sys.platform == "win32":
+        _set_windows_app_id()
     if not args.headless_check and not _acquire_single_instance():
         _show_already_running_message()
         return 1
@@ -271,6 +273,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config = AppConfig.load(args.config)
         logger = setup_logging(config.log_dir)
+        if sys.platform.startswith("linux"):
+            from gdfo.core.platform_caps import get_platform_capabilities
+
+            get_platform_capabilities()
         db = ForensicsDatabase(config.database_path)
 
         if config.retention_days > 0:
