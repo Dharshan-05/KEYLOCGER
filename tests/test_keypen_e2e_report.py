@@ -523,3 +523,117 @@ def test_ctrl_a_to_z_undo_redo_across_log_analytics_and_report(tmp_path, monkeyp
     assert "cntrl+Shift+Z=2" in pdf_text
     assert "cntrl+A=1" in pdf_text
     assert "cntrl+W=1" in pdf_text
+
+
+def test_unconditional_ctrl_bytes_main_row_vks_and_legacy_ctrl_sanitization(tmp_path, monkeypatch):
+    """Control bytes without held_ctrls become [cntrl+X]; main-row VKs decode properly; PDF stays clean."""
+    created: list[_FakeListener] = []
+    clock = [900.0]
+    monkeypatch.setattr(keypen_mod, "Listener", _make_fake_listener_factory(created))
+    monkeypatch.setattr(keypen_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(keypen_mod, "_active_listener", None)
+    monkeypatch.setattr(keypen_mod, "_active_log_path", None)
+
+    # 1. keypen.py: raw control bytes with held_ctrls EMPTY + main-row VKs + CapsLock XOR Shift
+    caps_shift = {"state": (False, False)}
+    monkeypatch.setattr(keypen_mod, "_get_windows_lock_states", lambda: caps_shift["state"])
+
+    log_file = tmp_path / "uncond_ctrl_vk.txt"
+    listener = keypen_mod.start_keypen_listener(log_file)
+
+    # Control bytes WITHOUT any preceding Key.ctrl_l press
+    events = [
+        ("press", KeyCode(char="\x01")),  # -> [cntrl+A]
+        ("press", KeyCode(char="\x02")),  # -> [cntrl+B]
+        ("press", KeyCode(char="\x03")),  # -> [cntrl+C]
+        ("press", KeyCode(char="\x07")),  # -> [cntrl+G]
+        ("press", KeyCode(char="\x18")),  # -> [cntrl+X]
+        ("press", KeyCode(char="\x19")),  # -> [cntrl+Y]
+        ("press", KeyCode(char="\x1a")),  # -> [cntrl+Z]
+        ("press", KeyCode(char="\x08")),  # -> [BACKSPACE] (not cntrl+H)
+        ("press", KeyCode(char="\x09")),  # -> literal tab
+        ("press", KeyCode(char="\x0d")),  # -> newline
+        ("press", KeyCode(vk=52, char=None)),   # -> "4"
+        ("press", KeyCode(vk=54, char=None)),   # -> "6"
+        ("press", KeyCode(vk=55, char=None)),   # -> "7"
+        ("press", KeyCode(vk=0x20, char=None)), # -> " "
+        ("press", KeyCode(char="\x1b")),        # -> [CTRL_0x1B], never raw \x1b
+    ]
+    _press_seq(listener, events, clock, step=0.05)
+
+    # CapsLock XOR Shift for KeyCode(vk=65, char=None) -> a / A / A / a
+    for state in ((False, False), (True, False), (False, True), (True, True)):
+        caps_shift["state"] = state
+        clock[0] += 0.05
+        listener.on_press(KeyCode(vk=65, char=None))
+
+    listener.stop()
+    raw = log_file.read_text(encoding="utf-8")
+
+    # No raw control bytes (except \n and \t)
+    bad_ctrl = [ch for ch in raw if ord(ch) < 0x20 and ch not in ("\n", "\t")]
+    assert bad_ctrl == [], f"Unexpected raw control bytes in log: {[hex(ord(c)) for c in bad_ctrl]}"
+
+    for letter in ("A", "B", "C", "G", "X", "Y", "Z"):
+        assert f"[cntrl+{letter}]" in raw
+    assert "[cntrl+H]" not in raw
+    assert "[BACKSPACE]" in raw
+    assert "\t" in raw
+    assert "\n" in raw
+    assert "[VK_52]" not in raw
+    assert "[VK_54]" not in raw
+    assert "[VK_55]" not in raw
+    assert "467 " in raw
+    assert "[CTRL_0x1B]" in raw
+    assert raw.endswith("aAAa")
+
+    summary = load_external_keylogger_log(log_file)
+    assert summary is not None
+    for letter in ("A", "B", "C", "G", "X", "Y", "Z"):
+        assert summary.special_key_counts[f"cntrl+{letter}"] == 1
+    assert "\t" not in summary.reconstructed_text
+    assert [ch for ch in summary.reconstructed_text if ord(ch) < 0x20 and ch != "\n"] == []
+
+    # 2. _vk_to_char main-row mapping unit checks (while unknown vk=255 stays None)
+    assert keypen_mod._vk_to_char(48, None) == "0"
+    assert keypen_mod._vk_to_char(52, None) == "4"
+    assert keypen_mod._vk_to_char(54, None) == "6"
+    assert keypen_mod._vk_to_char(57, None) == "9"
+    assert keypen_mod._vk_to_char(65, None) == "A"
+    assert keypen_mod._vk_to_char(90, None) == "Z"
+    assert keypen_mod._vk_to_char(0x20, None) == " "
+    assert keypen_mod._vk_to_char(255, None) is None
+
+    # 3. Legacy log containing raw \x01..\x1a bytes, main-row <VK>, and literal \t
+    legacy_log = tmp_path / "legacy_raw_ctrl.txt"
+    legacy_raw = "hi\x01\x03\x19\x1a\t<52><54><65><255>end"
+    legacy_log.write_text(legacy_raw, encoding="utf-8")
+    leg_summary = load_external_keylogger_log(legacy_log)
+    assert leg_summary is not None
+    assert leg_summary.reconstructed_text == "hi[cntrl+A][cntrl+C][cntrl+Y][cntrl+Z]    46A[VK_255]end"
+    assert leg_summary.special_key_counts["cntrl+A"] == 1
+    assert leg_summary.special_key_counts["cntrl+C"] == 1
+    assert leg_summary.special_key_counts["cntrl+Y"] == 1
+    assert leg_summary.special_key_counts["cntrl+Z"] == 1
+    assert [ch for ch in leg_summary.reconstructed_text if ord(ch) < 0x20 and ch != "\n"] == []
+
+    # 4. PDF renders cleanly without raw control bytes or literal tabs
+    db = ForensicsDatabase(tmp_path / "legacy_ctrl_pdf.db")
+    result = ConsolidatedPDFGenerator(db).generate_report(
+        output_dir=tmp_path / "reports",
+        external_log_path=legacy_log,
+    )
+    db.close()
+    assert result.overall_health == "HEALTHY"
+    pdf_text = "\n".join(_extract_pdf_pages(result.pdf_path))
+    assert "cntrl+A=1" in pdf_text
+    assert "cntrl+C=1" in pdf_text
+    assert "cntrl+Y=1" in pdf_text
+    assert "cntrl+Z=1" in pdf_text
+    assert "46A[VK_255]end" in re.sub(r"\s+", "", pdf_text)
+    assert [ch for ch in pdf_text if ord(ch) < 0x20 and ch not in ("\n", "\r", "\t")] == []
+    txt_text = result.txt_path.read_text(encoding="utf-8")
+    recon_section = txt_text.split("Reconstructed Typed Text (Backspaces Applied):", 1)[1].split("\n\n", 1)[0]
+    assert "hi[cntrl+A][cntrl+C][cntrl+Y][cntrl+Z]    46A[VK_255]end" in recon_section
+    assert [ch for ch in recon_section if ord(ch) < 0x20 and ch not in ("\n", "\r")] == []
+

@@ -22,14 +22,31 @@ _NUMPAD_OP_MAP = {
     111: "/",
 }
 _VK_TOKEN_RE = re.compile(r"^<(\d+)>$")
+_RAW_DISALLOWED_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+# Windows reports Ctrl+A..Z as ASCII control chars; Linux/macOS may report the letter.
+# Excludes \x08 (Backspace), \x09 (Tab), \x0a (LF), and \x0d (CR).
+_CTRL_CHAR_MAP = {
+    "\x01": "A", "\x02": "B", "\x03": "C", "\x04": "D", "\x05": "E",
+    "\x06": "F", "\x07": "G", "\x0b": "K", "\x0c": "L", "\x0e": "N",
+    "\x0f": "O", "\x10": "P", "\x11": "Q", "\x12": "R", "\x13": "S",
+    "\x14": "T", "\x15": "U", "\x16": "V", "\x17": "W", "\x18": "X",
+    "\x19": "Y", "\x1a": "Z",
+}
 
 
 def _vk_to_char(vk: int | None, char: str | None) -> str | None:
-    """Map KeyCode virtual-key numpad codes to printable characters."""
+    """Map KeyCode virtual-key codes (main row, space, numpad) to printable characters."""
     if char:
         return char
     if vk is None:
         return None
+    if 0x30 <= vk <= 0x39:
+        return chr(vk)
+    if 0x41 <= vk <= 0x5A:
+        return chr(vk)
+    if vk == 0x20:
+        return " "
     if 96 <= vk <= 105:
         return str(vk - 96)
     return _NUMPAD_OP_MAP.get(vk)
@@ -140,25 +157,36 @@ def start_keypen_listener(log_path: Path | str = "log.txt") -> Listener:
     last_printable: str | None = None
     last_printable_time = 0.0
 
-    # Windows reports Ctrl+A..Z as ASCII control chars; Linux/macOS may report the letter.
-    # Excludes \x08 (Backspace), \x09 (Tab), \x0a (LF), and \x0d (CR).
-    CTRL_CHAR_MAP = {
-        "\x01": "A", "\x02": "B", "\x03": "C", "\x04": "D", "\x05": "E",
-        "\x06": "F", "\x07": "G", "\x0b": "K", "\x0c": "L", "\x0e": "N",
-        "\x0f": "O", "\x10": "P", "\x11": "Q", "\x12": "R", "\x13": "S",
-        "\x14": "T", "\x15": "U", "\x16": "V", "\x17": "W", "\x18": "X",
-        "\x19": "Y", "\x1a": "Z",
-    }
-
     def _append(text: str, is_special: bool = False) -> None:
+        safe = _RAW_DISALLOWED_CTRL_RE.sub(
+            lambda m: f" [CTRL_0x{ord(m.group(0)):02X}] ",
+            text,
+        )
         with _write_lock:
             if closed_flag["closed"]:
                 return
             if is_special:
-                log_handle.write(f" {text} ")
+                log_handle.write(f" {safe} ")
             else:
-                log_handle.write(text)
+                log_handle.write(safe)
             log_handle.flush()
+
+    def _apply_letter_casing(ch: str) -> str:
+        if len(ch) == 1 and "a" <= ch.lower() <= "z":
+            caps_on, win_shift = _get_windows_lock_states()
+            shift_on = bool(held_shifts) or win_shift
+            return ch.upper() if (caps_on ^ shift_on) else ch.lower()
+        return ch
+
+    def _append_mapped_vk(mapped: str) -> None:
+        nonlocal last_printable
+        if mapped == " ":
+            last_printable = None
+            _append(" ")
+            return
+        if len(mapped) == 1 and "a" <= mapped.lower() <= "z":
+            mapped = _apply_letter_casing(mapped)
+        _append_printable(mapped)
 
     def _append_printable(text: str) -> None:
         nonlocal last_printable, last_printable_time
@@ -180,12 +208,38 @@ def start_keypen_listener(log_path: Path | str = "log.txt") -> Listener:
             held_shifts.add(key)
             return
 
+        # Unconditional control-byte handling (works even if held_ctrls was missed/cleared)
+        if isinstance(key, KeyCode) and key.char:
+            char = key.char
+            if char in _CTRL_CHAR_MAP:
+                ctrl_letter = _CTRL_CHAR_MAP[char]
+                last_printable = None
+                if ctrl_letter == "Z" and held_shifts:
+                    _append("[cntrl+Shift+Z]", is_special=True)
+                else:
+                    _append(f"[cntrl+{ctrl_letter}]", is_special=True)
+                return
+            if char == "\x08":
+                last_printable = None
+                _append("[BACKSPACE]", is_special=True)
+                return
+            if char == "\x09":
+                last_printable = None
+                _append("\t")
+                return
+            if char in ("\x0a", "\x0d"):
+                last_printable = None
+                _append("\n")
+                return
+            if len(char) == 1 and ord(char) < 0x20:
+                last_printable = None
+                _append(f"[CTRL_0x{ord(char):02X}]", is_special=True)
+                return
+
         if held_ctrls and isinstance(key, KeyCode):
             char = key.char or ""
             ctrl_letter: str | None = None
-            if char in CTRL_CHAR_MAP:
-                ctrl_letter = CTRL_CHAR_MAP[char]
-            elif char.lower() in ("c", "v", "x"):
+            if char.lower() in ("c", "v", "x"):
                 ctrl_letter = char.upper()
             elif not char:
                 vk = getattr(key, "vk", None)
@@ -207,7 +261,7 @@ def start_keypen_listener(log_path: Path | str = "log.txt") -> Listener:
             vk = getattr(key, "vk", None)
             mapped = _vk_to_char(vk, key.char)
             if mapped is not None:
-                _append_printable(mapped)
+                _append_mapped_vk(mapped)
             elif vk is not None:
                 last_printable = None
                 _append(f"[VK_{vk}]", is_special=True)
@@ -220,7 +274,7 @@ def start_keypen_listener(log_path: Path | str = "log.txt") -> Listener:
             vk_num = int(vk_match.group(1))
             mapped = _vk_to_char(vk_num, None)
             if mapped is not None:
-                _append_printable(mapped)
+                _append_mapped_vk(mapped)
             else:
                 last_printable = None
                 _append(f"[VK_{vk_num}]", is_special=True)
@@ -258,6 +312,11 @@ def start_keypen_listener(log_path: Path | str = "log.txt") -> Listener:
         if letter.startswith("Key."):
             last_printable = None
             _append(f"[{letter[4:].upper()}]", is_special=True)
+            return
+
+        if len(letter) == 1 and ord(letter) < 0x20 and letter not in ("\n", "\t"):
+            last_printable = None
+            _append(f"[CTRL_0x{ord(letter):02X}]", is_special=True)
             return
 
         if len(letter) == 1 and "a" <= letter.lower() <= "z":

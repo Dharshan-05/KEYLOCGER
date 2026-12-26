@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -501,6 +502,14 @@ class ConsolidatedPDFGenerator:
         def _esc(val: Any) -> str:
             return str(val).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
+        def _sanitize_pdf_text(val: Any) -> str:
+            text = str(val).replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+            return re.sub(
+                r"[\x00-\x08\x0b\x0c\x0e-\x1f]",
+                lambda m: f"[CTRL_0x{ord(m.group(0)):02X}]",
+                text,
+            )
+
         def _styled_table(rows: list[list[Any]], col_widths: list[float] | None = None) -> Table:
             wrapped_rows: list[list[Any]] = []
             for r_idx, row in enumerate(rows):
@@ -909,11 +918,13 @@ class ConsolidatedPDFGenerator:
                 story.append(Paragraph(f"Special Key Tokens: {_esc(top_tokens)}", body_style))
             if ext_log.reconstructed_text:
                 story.append(Paragraph("<b>Reconstructed Typed Text (Backspaces Applied):</b>", body_style))
-                recon_chunks = _chunk_text_for_pdf(ext_log.reconstructed_text, max_chars=800)
+                safe_recon = _sanitize_pdf_text(ext_log.reconstructed_text)
+                recon_chunks = _chunk_text_for_pdf(safe_recon, max_chars=800)
                 recon_rows: list[list[Any]] = []
                 for chunk in recon_chunks:
                     recon_html = (
                         _esc(chunk)
+                        .replace("\t", "&#160;&#160;&#160;&#160;")
                         .replace("\n", "<br/>")
                         .replace("    ", "&#160;&#160;&#160;&#160;")
                     )
@@ -937,7 +948,8 @@ class ConsolidatedPDFGenerator:
             if ext_log.preview_lines:
                 ext_tbl_rows: list[list[Any]] = [["Line #", "External Keylogger Log Content"]]
                 for idx, ln in enumerate(ext_log.preview_lines, start=1):
-                    chunks = _chunk_text_for_pdf(ln, max_chars=800) or [""]
+                    safe_ln = _sanitize_pdf_text(ln)
+                    chunks = _chunk_text_for_pdf(safe_ln, max_chars=800) or [""]
                     for c_idx, chunk in enumerate(chunks):
                         if c_idx == 0:
                             row_lbl = str(idx)
@@ -945,9 +957,10 @@ class ConsolidatedPDFGenerator:
                             row_lbl = f"{idx} (cont.)"
                         else:
                             row_lbl = f"{idx} (cont. {c_idx})"
+                        chunk_html = _esc(chunk).replace("\t", "&#160;&#160;&#160;&#160;")
                         ext_tbl_rows.append([
                             Paragraph(_esc(row_lbl), cell_style),
-                            Paragraph(_esc(chunk), body_style),
+                            Paragraph(chunk_html, body_style),
                         ])
                 story.append(_styled_table(ext_tbl_rows, [58, 435]))
                 story.append(Spacer(1, 8))

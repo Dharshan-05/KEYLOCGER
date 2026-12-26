@@ -28,10 +28,20 @@ _MARKER_TOKEN_RE = re.compile(
     r"\[(BACKSPACE|ENTER|SHIFT|ALT|CTRL|SPACE|TAB|ESC|UP|DOWN|LEFT|RIGHT)\]",
     re.IGNORECASE,
 )
+_VK_MARKER_RE = re.compile(r"\[VK_(\d+)\]")
 
+# Legacy raw ASCII control chars \x01..\x1a (excluding \x08 BS, \x09 TAB, \x0a LF, \x0d CR)
+_CTRL_CHAR_MAP = {
+    "\x01": "A", "\x02": "B", "\x03": "C", "\x04": "D", "\x05": "E",
+    "\x06": "F", "\x07": "G", "\x0b": "K", "\x0c": "L", "\x0e": "N",
+    "\x0f": "O", "\x10": "P", "\x11": "Q", "\x12": "R", "\x13": "S",
+    "\x14": "T", "\x15": "U", "\x16": "V", "\x17": "W", "\x18": "X",
+    "\x19": "Y", "\x1a": "Z",
+}
+_RAW_CTRL_RE = re.compile(r"[\x01-\x07\x0b\x0c\x0e-\x1a]")
 
 _RECON_TOKEN_RE = re.compile(
-    rf"\[([A-Za-z0-9_+.-]+)\]|Key\.({_PYNPUT_KEY_NAMES}|[a-z0-9_]+?(?=Key\.|[^a-z0-9_]|$))|<(\d+)>"
+    rf"\[([A-Za-z0-9_+.-]+)\]|Key\.({_PYNPUT_KEY_NAMES}|[a-z0-9_]+?(?=Key\.|[^a-z0-9_]|$))|<(\d+)>|([\x00-\x09\x0b-\x1f])"
 )
 
 _NUMPAD_VK_OP_MAP = {
@@ -71,6 +81,7 @@ def _reconstruct_typed_text(raw_text: str) -> str:
         bracket_tok = m.group(1)
         legacy_key = m.group(2)
         vk_str = m.group(3)
+        raw_ctrl = m.group(4)
 
         if bracket_tok is not None:
             # Strip artificial leading/trailing space padding added by keypen.py
@@ -101,8 +112,22 @@ def _reconstruct_typed_text(raw_text: str) -> str:
                 out.append(str(vk - 96))
             elif vk in _NUMPAD_VK_OP_MAP:
                 out.append(_NUMPAD_VK_OP_MAP[vk])
+            elif 48 <= vk <= 57 or 65 <= vk <= 90:
+                out.append(chr(vk))
+            elif vk == 32:
+                out.append(" ")
             else:
                 out.append(f"[VK_{vk}]")
+        elif raw_ctrl is not None:
+            pos = m.end()
+            if raw_ctrl == "\x08":
+                _pop_one_char(out)
+            elif raw_ctrl == "\x09":
+                out.extend([" ", " ", " ", " "])
+            elif raw_ctrl in _CTRL_CHAR_MAP:
+                out.append(f"[cntrl+{_CTRL_CHAR_MAP[raw_ctrl]}]")
+            else:
+                out.append(f"[CTRL_0x{ord(raw_ctrl):02X}]")
         else:
             pos = m.end()
             kname = (legacy_key or "").lower()
@@ -231,6 +256,14 @@ def load_external_keylogger_log(
 
     for m in _MARKER_TOKEN_RE.findall(text):
         k = m.upper()
+        special_counts[k] = special_counts.get(k, 0) + 1
+
+    for ctrl_ch in _RAW_CTRL_RE.findall(text):
+        k = f"cntrl+{_CTRL_CHAR_MAP[ctrl_ch]}"
+        special_counts[k] = special_counts.get(k, 0) + 1
+
+    for vk_num in _VK_MARKER_RE.findall(text):
+        k = f"VK_{vk_num}"
         special_counts[k] = special_counts.get(k, 0) + 1
 
     special_counts = dict(sorted(special_counts.items(), key=lambda kv: (-kv[1], kv[0])))
