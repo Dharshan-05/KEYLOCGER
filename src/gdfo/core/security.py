@@ -3,8 +3,18 @@
 from __future__ import annotations
 
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+
+def default_excluded_apps_for_platform() -> list[str]:
+    """Return default sensitive password-manager app names for the active platform."""
+    if sys.platform == "win32":
+        return ["1password.exe", "bitwarden.exe", "keepass.exe", "keepassxc.exe"]
+    if sys.platform == "darwin":
+        return ["1password", "1password 7", "1password 8", "bitwarden", "keepassxc"]
+    return ["1password", "bitwarden", "keepassxc", "keepass"]
 
 
 @dataclass(frozen=True, slots=True)

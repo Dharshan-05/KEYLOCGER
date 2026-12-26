@@ -7,11 +7,11 @@ auditable permission/monitoring events.
 
 from __future__ import annotations
 
-import ctypes
 import hashlib
 import json
 import logging
 import os
+import plistlib
 import sqlite3
 import sys
 import threading
@@ -59,6 +59,58 @@ EXACT_TEXT_SUPPORTED_EXES: frozenset[str] = frozenset(
 
 MAX_EXE_HASH_BYTES = 256 * 1024 * 1024  # 256 MB cap for executable SHA-256
 
+_SENSITIVE_APPS_WIN32: frozenset[str] = frozenset(
+    {"1password.exe", "bitwarden.exe", "keepass.exe", "keepassxc.exe"}
+)
+_SENSITIVE_APPS_DARWIN: frozenset[str] = frozenset(
+    {"1password", "1password 7", "1password 8", "bitwarden", "keepassxc"}
+)
+_SENSITIVE_APPS_LINUX: frozenset[str] = frozenset(
+    {"1password", "bitwarden", "keepassxc", "keepass"}
+)
+_SENSITIVE_BUNDLE_PREFIXES_DARWIN: tuple[str, ...] = (
+    "com.1password.",
+    "com.bitwarden.",
+    "org.keepassxc.",
+)
+
+
+def get_sensitive_apps_for_platform() -> frozenset[str]:
+    """Return the sensitive-app exclusion set for the current platform."""
+    if sys.platform == "win32":
+        return _SENSITIVE_APPS_WIN32
+    if sys.platform == "darwin":
+        return _SENSITIVE_APPS_DARWIN
+    return _SENSITIVE_APPS_LINUX
+
+
+def is_sensitive_app(name: str, exe_path: str | None = None) -> bool:
+    """Return True if the app name, executable basename, or macOS bundle ID is sensitive."""
+    norm_name = (name or "").strip().lower()
+    norm_path = (exe_path or "").strip().lower()
+    base = Path(exe_path).name.strip().lower() if exe_path else ""
+
+    if sys.platform == "win32":
+        stripped_set = {s.removesuffix(".exe") for s in _SENSITIVE_APPS_WIN32}
+        if norm_name in _SENSITIVE_APPS_WIN32 or base in _SENSITIVE_APPS_WIN32:
+            return True
+        if norm_name and norm_name.removesuffix(".exe") in stripped_set:
+            return True
+        if base and base.removesuffix(".exe") in stripped_set:
+            return True
+        return False
+
+    if sys.platform == "darwin":
+        if any(norm_name.startswith(p) or p in norm_path for p in _SENSITIVE_BUNDLE_PREFIXES_DARWIN):
+            return True
+        candidates = {c for c in (norm_name, base) if c}
+        for c in list(candidates):
+            if c.endswith(".app"):
+                candidates.add(c[:-4])
+        return any(c in _SENSITIVE_APPS_DARWIN for c in candidates)
+
+    return norm_name in _SENSITIVE_APPS_LINUX or base in _SENSITIVE_APPS_LINUX
+
 
 def _is_temp_or_uninstaller(
     name: str,
@@ -92,7 +144,7 @@ def compute_executable_identity(exe_path: Path | str) -> str:
             return ""
         h = hashlib.sha256()
         with p.open("rb") as f:
-            for chunk in iter(lambda: f.read(65536), b""):
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
                 h.update(chunk)
         return h.hexdigest()
     except OSError:
@@ -104,6 +156,8 @@ def get_windows_publisher(exe_path: Path | str) -> str:
     if sys.platform != "win32":
         return "UNKNOWN"
     try:
+        import ctypes
+
         p = str(Path(exe_path))
         if not Path(p).is_file():
             return "UNKNOWN"
@@ -140,6 +194,103 @@ def get_windows_publisher(exe_path: Path | str) -> str:
     except Exception:
         return "UNKNOWN"
     return "UNKNOWN"
+
+
+def _find_macos_app_bundle(exe_path: Path) -> Path | None:
+    """Locate the enclosing .app bundle directory for a macOS binary path."""
+    if exe_path.suffix == ".app":
+        return exe_path
+    for parent in exe_path.parents:
+        if parent.suffix == ".app":
+            return parent
+    return None
+
+
+def get_executable_identity(
+    path_or_pid: Path | str | int,
+    *,
+    pid: int | None = None,
+) -> dict[str, Any]:
+    """Return OS-aware executable identity metadata without failing on missing files."""
+    exe_path = ""
+    eff_pid = pid
+    if isinstance(path_or_pid, int) and not isinstance(path_or_pid, bool):
+        eff_pid = path_or_pid
+        try:
+            exe_path = psutil.Process(eff_pid).exe() or ""
+        except Exception:
+            exe_path = ""
+    elif path_or_pid:
+        exe_path = str(path_or_pid)
+
+    sha256 = compute_executable_identity(exe_path) if exe_path else ""
+
+    if sys.platform == "win32":
+        publisher = get_windows_publisher(exe_path) if exe_path else "UNKNOWN"
+        app_name = Path(exe_path).stem if exe_path else ""
+        return {
+            "app_name": app_name,
+            "executable_path": exe_path,
+            "sha256": sha256,
+            "publisher": publisher,
+            "file_version": "",
+            "product_name": "",
+            "company_name": publisher,
+            "bundle_id": "",
+        }
+
+    if sys.platform == "darwin":
+        bundle_id = ""
+        app_name = Path(exe_path).name if exe_path else ""
+        if exe_path:
+            bundle = _find_macos_app_bundle(Path(exe_path))
+            if bundle is not None:
+                info_plist = bundle / "Contents" / "Info.plist"
+                try:
+                    with info_plist.open("rb") as fh:
+                        plist_data = plistlib.load(fh)
+                    if isinstance(plist_data, dict):
+                        bundle_id = str(plist_data.get("CFBundleIdentifier") or "")
+                        bundle_name = str(plist_data.get("CFBundleName") or "")
+                        if bundle_name:
+                            app_name = bundle_name
+                except (OSError, plistlib.InvalidFileException, ValueError):
+                    pass
+        return {
+            "app_name": app_name,
+            "executable_path": exe_path,
+            "sha256": sha256,
+            "publisher": "UNKNOWN",
+            "file_version": "",
+            "product_name": app_name,
+            "company_name": "UNKNOWN",
+            "bundle_id": bundle_id,
+        }
+
+    # Linux / other POSIX
+    comm_name = ""
+    if eff_pid is not None and eff_pid > 0:
+        try:
+            comm_name = Path(f"/proc/{eff_pid}/comm").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            pass
+        if not exe_path:
+            try:
+                exe_path = os.readlink(f"/proc/{eff_pid}/exe")
+                sha256 = compute_executable_identity(exe_path) if exe_path else ""
+            except OSError:
+                pass
+    app_name = comm_name or (Path(exe_path).name if exe_path else "")
+    return {
+        "app_name": app_name,
+        "executable_path": exe_path,
+        "sha256": sha256,
+        "publisher": "UNKNOWN",
+        "file_version": "",
+        "product_name": app_name,
+        "company_name": "UNKNOWN",
+        "bundle_id": "",
+    }
 
 
 def detect_integration_capabilities(exe_name: str, exe_path: str = "") -> dict[str, Any]:
@@ -182,9 +333,13 @@ class ApplicationAccessManager:
         self.security = security or SecurityPrivacyManager()
         self._lock = threading.Lock()
 
-    def _is_excluded(self, exe_name: str) -> bool:
+    def _is_excluded(self, exe_name: str, exe_path: str | None = None) -> bool:
         low = exe_name.strip().lower()
-        return low in {e.strip().lower() for e in self.security.excluded_apps}
+        if low in {e.strip().lower() for e in self.security.excluded_apps}:
+            return True
+        if sys.platform != "win32":
+            return is_sensitive_app(exe_name, exe_path)
+        return False
 
     def _ensure_default_permissions(self, application_id: str) -> None:
         for perm in PERMISSION_TYPES:
@@ -215,7 +370,7 @@ class ApplicationAccessManager:
         *,
         skip_temp_dir: bool = True,
     ) -> dict[str, Any] | None:
-        if not exe_name or self._is_excluded(exe_name):
+        if not exe_name or self._is_excluded(exe_name, exe_path):
             return None
         if _is_temp_or_uninstaller(exe_name, exe_path, check_temp_dir=skip_temp_dir):
             return None
@@ -237,7 +392,7 @@ class ApplicationAccessManager:
             if row is not None:
                 app_id = str(row["application_id"])
                 pub = publisher or str(row["publisher"] or "UNKNOWN")
-                if pub == "UNKNOWN" and exe_path:
+                if pub == "UNKNOWN" and exe_path and sys.platform == "win32":
                     pub = get_windows_publisher(exe_path)
                 fid = file_identity or str(row["file_identity"] or "")
                 if not fid and exe_path:
@@ -263,7 +418,12 @@ class ApplicationAccessManager:
                 return self.get_application(app_id)
 
             app_id = f"APPREG-{uuid.uuid4().hex[:12].upper()}"
-            pub = publisher or (get_windows_publisher(exe_path) if exe_path else "UNKNOWN")
+            if publisher:
+                pub = publisher
+            elif exe_path and sys.platform == "win32":
+                pub = get_windows_publisher(exe_path)
+            else:
+                pub = "UNKNOWN"
             fid = file_identity if file_identity is not None else (compute_executable_identity(exe_path) if exe_path else "")
 
             self.db.execute(

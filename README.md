@@ -24,3 +24,29 @@
 - Settings page manages Database path, Idle Threshold, Windows Startup toggle, Save Settings, Backup Database, and Restore Database.
 - User settings persist to `data/user_config.json` (dev) or `%LOCALAPPDATA%\GDFO\config\user_config.json` (frozen), leaving `config/default_config.json` untouched.
 - **Clear History** requires monitoring to be stopped and deletes DB history, truncates `log.txt`, and removes timestamped report subfolders under `data/reports/`.
+
+## Cross-Platform Support (macOS & Linux)
+
+GDFO remains Windows-primary and additionally provides cross-platform foundations, adapters, autostart managers, and packaging assets on branch `mac-linux-support`.
+
+### Data, Config, and Log Directories
+- **Windows**: `%LOCALAPPDATA%\GDFO` (`config/`, `logs/`)
+- **macOS**: `~/Library/Application Support/GDFO` (`config/`), `~/Library/Logs/GDFO`
+- **Linux**: `$XDG_DATA_HOME/gdfo` (default `~/.local/share/gdfo`), `$XDG_CONFIG_HOME/gdfo` (default `~/.config/gdfo`), logs under `<data_dir>/logs`
+
+### Platform Capabilities & Permissions
+- **macOS (12.0+)**:
+  - Install dependencies: `pip install -r requirements-macos.txt`
+  - Foreground tracking uses `AppKit.NSWorkspace` (with `lsappinfo` fallback); idle detection uses `Quartz` (with `ioreg` fallback).
+  - Global keyboard capture uses `pynput` (`Cmd` as default shortcut modifier) and requires user-granted **Accessibility** and **Input Monitoring** permissions in *System Settings → Privacy & Security*.
+  - Autostart uses `~/Library/LaunchAgents/com.blackverse.gdfo.plist` (template at `packaging/com.blackverse.gdfo.plist`).
+- **Linux (X11 & Wayland)**:
+  - Install dependencies: `pip install -r requirements-linux.txt`
+  - On **X11**, foreground tracking uses `xdotool` (with `python-xlib` fallback), idle detection uses `xprintidle` (with DBus `org.freedesktop.ScreenSaver` fallback), and global keyboard capture uses `pynput` (`Ctrl` as default shortcut modifier).
+  - On **Wayland**, the OS blocks global keyboard/window inspection by design; GDFO detects `XDG_SESSION_TYPE=wayland`, logs a single warning, and runs in limited mode (file-system watching, Git investigation, and reporting remain available).
+  - Autostart uses `$XDG_CONFIG_HOME/autostart/gdfo.desktop` (template at `packaging/gdfo.desktop`).
+
+### Packaging (macOS & Linux)
+- **macOS `.app` / `.dmg`**: run `bash packaging/make_dmg.sh` on macOS (uses `gdfo-macos.spec`; place `assets/gdfo.icns` for a native `.icns` icon).
+- **Linux AppImage**: run `bash packaging/make_appimage.sh` on Linux with `appimagetool` available (uses `gdfo-linux.spec` and `packaging/gdfo.desktop`).
+

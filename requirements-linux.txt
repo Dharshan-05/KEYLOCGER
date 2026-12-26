@@ -1,0 +1,10 @@
+# Base dependencies (mirrors requirements.txt)
+-r requirements.txt
+
+# Linux X11 window/keyboard fallback and image support
+python-xlib>=0.33
+Pillow>=10.0.0
+# Optional system packages (install via apt/dnf/pacman):
+#   xdotool, xprintidle, libxcb-cursor0
+# Optional Python DBus binding for ScreenSaver idle fallback:
+#   dbus-python>=1.3

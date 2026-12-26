@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=GDFO (Global Digital Forensics & Observation)
+Comment=BLACKVERSE system-wide aggregate keyboard & app activity monitor
+Exec=GDFO
+Icon=gdfo
+Terminal=false
+Categories=Utility;Security;Development;
+StartupNotify=true
+X-GNOME-Autostart-enabled=true

@@ -8,6 +8,7 @@ import json
 import logging
 import platform
 import queue
+import sys
 import threading
 import time
 import uuid
@@ -18,10 +19,16 @@ from typing import Any, Callable
 from gdfo.adapters.base import BaseOSAdapter
 from gdfo.analysis.evidence_engine import EvidenceEngine
 from gdfo.core.models import ConfidenceStatus
+from gdfo.core.platform_caps import get_platform_capabilities
 from gdfo.core.security import SecurityPrivacyManager
 from gdfo.core.time_utils import now_bundle
 from gdfo.db.database import ForensicsDatabase
-from gdfo.monitoring.keyboard_layout import FN_TARGET_KEYS, detect_fn_hardware_capability
+from gdfo.monitoring.keyboard_layout import (
+    FN_TARGET_KEYS,
+    detect_fn_hardware_capability,
+    key_group_for_id,
+    normalize_posix_key,
+)
 
 SHORTCUT_MAP: dict[tuple[str, str], str] = {
     ("CTRL", "A"): "SELECT_ALL",
@@ -362,19 +369,20 @@ class KeyboardAnalyticsCollector:
         self._running = False
         self._paused = False
         self._buckets: dict[str, _WindowBucket] = {}
-        self._pressed_mono: dict[tuple[int, bool], float] = {}
+        self._pressed_mono: dict[tuple[Any, Any], float] = {}
         self._ctrl_down = False
         self._alt_down = False
         self._shift_down = False
         self._win_down = False
         self._fn_down = False
+        self._posix_modifiers: set[str] = set()
         self._limitation_note: str | None = None
         self._hook_thread: threading.Thread | None = None
         self._hook_thread_id: int | None = None
         self._hook_ready = threading.Event()
         self._hook_installed = False
         self._hook_cb: object | None = None
-        self._raw_queue: queue.Queue[tuple[int, bool, bool, float] | None] = queue.Queue(maxsize=50000)
+        self._raw_queue: queue.Queue[tuple[Any, ...] | None] = queue.Queue(maxsize=50000)
         self._health_status: str = "OK"
         self._hook_restart_attempts: int = 0
         self._consumer_thread: threading.Thread | None = None
@@ -532,17 +540,35 @@ class KeyboardAnalyticsCollector:
             self._db_write_status = "PENDING"
 
         if self.enable_os_hook and self._listener_backend != "none":
+            if sys.platform != "win32":
+                pcaps = get_platform_capabilities()
+                if not pcaps.can_capture_global_keyboard:
+                    self._running = False
+                    self._tracking_state = "STOPPED"
+                    self._health_status = "DEGRADED"
+                    self._collector_health = "DEGRADED"
+                    self._active_listener_backend = "NONE"
+                    self._limitation_note = (
+                        "Global keyboard capture unavailable on this session "
+                        "(Wayland or missing permission)"
+                    )
+                    self._last_error = self._limitation_note
+                    self._logger.warning("%s", self._limitation_note)
+                    return False, self._limitation_note
             with self._listener_lock:
                 started_backend = self._start_single_listener()
             if not started_backend:
                 self._running = False
                 self._tracking_state = "STOPPED"
-                self._collector_health = "ERROR"
+                if self._health_status != "FAILED":
+                    self._collector_health = "ERROR"
                 self._active_listener_backend = "NONE"
                 self._last_error = self._limitation_note or "Failed to initialize keyboard listener."
                 self._logger.error("Hook start failed: %s", self._last_error)
                 return False, self._last_error
             self._active_listener_backend = started_backend
+            if sys.platform != "win32":
+                self._health_status = "OK"
             self._collector_health = "HOOK_INSTALLED_AWAITING_EVENTS"
             self._logger.info("%s installed; awaiting real physical events.", started_backend)
         else:
@@ -563,7 +589,12 @@ class KeyboardAnalyticsCollector:
         if self._pynput_listener is not None:
             return "PYNPUT"
 
-        is_win = platform.system().lower() == "windows"
+        is_win = sys.platform == "win32"
+        if not is_win:
+            if self._start_posix_listener():
+                return "PYNPUT"
+            return None
+
         if self._listener_backend in ("auto", "wh_keyboard_ll") and is_win:
             if self._start_windows_hook():
                 return "WH_KEYBOARD_LL"
@@ -577,6 +608,58 @@ class KeyboardAnalyticsCollector:
         if not self._limitation_note:
             self._limitation_note = f"No supported keyboard listener backend available ({self._listener_backend})."
         return None
+
+    def _start_posix_listener(self) -> bool:
+        """Start Linux/macOS pynput.keyboard.Listener feeding the shared bounded _raw_queue."""
+        if self._pynput_listener is not None:
+            return True
+        pcaps = get_platform_capabilities()
+        if not pcaps.can_capture_global_keyboard:
+            self._health_status = "DEGRADED"
+            self._collector_health = "DEGRADED"
+            self._limitation_note = (
+                "Global keyboard capture unavailable on this session "
+                "(Wayland or missing permission)"
+            )
+            self._last_error = self._limitation_note
+            return False
+
+        try:
+            from pynput.keyboard import Listener, Key, KeyCode  # type: ignore[import-not-found]
+        except Exception as exc:
+            self._health_status = "FAILED"
+            self._collector_health = "ERROR"
+            self._limitation_note = f"pynput listener unavailable: {exc}"
+            self._last_error = self._limitation_note
+            self._logger.exception("%s", self._limitation_note)
+            return False
+        _ = (Key, KeyCode)
+
+        if self._consumer_thread is None or not self._consumer_thread.is_alive():
+            self._consumer_thread = threading.Thread(target=self._consumer_loop, daemon=True)
+            self._consumer_thread.start()
+
+        for attempt in range(2):
+            try:
+                listener = Listener(
+                    on_press=lambda k: self._enqueue_raw_event(("POSIX", k, True, time.monotonic())),
+                    on_release=lambda k: self._enqueue_raw_event(("POSIX", k, False, time.monotonic())),
+                )
+                listener.start()
+                self._pynput_listener = listener
+                self._health_status = "OK"
+                return True
+            except Exception as exc:
+                self._limitation_note = f"Failed to start POSIX pynput keyboard listener: {exc}"
+                self._last_error = self._limitation_note
+                self._pynput_listener = None
+                if attempt == 0:
+                    self._hook_restart_attempts += 1
+                    self._logger.exception("%s; retrying once.", self._limitation_note)
+                else:
+                    self._health_status = "FAILED"
+                    self._collector_health = "ERROR"
+        return False
 
     def _start_pynput_listener(self) -> bool:
         """Start optional pynput.keyboard.Listener fallback ONLY when WH_KEYBOARD_LL is not active."""
@@ -630,8 +713,8 @@ class KeyboardAnalyticsCollector:
         self._hook_ready.wait(timeout=2.0)
         return self._hook_installed
 
-    def _enqueue_raw_event(self, item: tuple[int, bool, bool, float] | None) -> None:
-        """Enqueue a raw VK event into the bounded queue; drop oldest on overflow."""
+    def _enqueue_raw_event(self, item: tuple[Any, ...] | None) -> None:
+        """Enqueue a raw key event into the bounded queue; drop oldest on overflow."""
         try:
             self._raw_queue.put_nowait(item)
         except queue.Full:
@@ -684,13 +767,33 @@ class KeyboardAnalyticsCollector:
         return self._cached_app, self._cached_exe, self._cached_pid, self._cached_title
 
     def _consumer_loop(self) -> None:
-        """Process queued raw VK events off the WH_KEYBOARD_LL thread so the OS hook never times out."""
+        """Process queued raw key events off the OS hook/listener thread so callbacks never block."""
         try:
             while True:
                 item = self._raw_queue.get()
                 if item is None:
                     break
                 try:
+                    if item[0] == "POSIX":
+                        _, raw_key, is_down, now_m = item
+                        if not self._running or self._paused:
+                            continue
+                        if not self._callback_seen:
+                            self._callback_seen = True
+                            self._collector_health = "HEALTHY (RECEIVING_EVENTS)"
+                            self._health_status = "OK"
+                            self._logger.info("First POSIX pynput callback event received by consumer worker.")
+                        app_n, exe_p, pid_v, title_v = self._resolve_foreground_context(now_m)
+                        self._record_posix_key_event(
+                            raw_key,
+                            is_down,
+                            app_n,
+                            window_title=title_v,
+                            exe_path=exe_p,
+                            pid=pid_v,
+                            monotonic_now=now_m,
+                        )
+                        continue
                     vk, is_ext, is_down, now_m = item
                     if not self._running or self._paused:
                         continue
@@ -718,6 +821,161 @@ class KeyboardAnalyticsCollector:
             self._health_status = "FAILED"
             self._last_error = f"Keyboard consumer thread crashed: {exc}"
             self._logger.exception("%s", self._last_error)
+
+    @staticmethod
+    def _posix_modifier_name(key_id: str) -> str | None:
+        low = key_id.lower()
+        if low in ("key.shift", "key.shift_l", "key.shift_r"):
+            return "SHIFT"
+        if low in ("key.ctrl", "key.ctrl_l", "key.ctrl_r"):
+            return "CTRL"
+        if low in ("key.alt", "key.alt_l", "key.alt_r", "key.alt_gr"):
+            return "ALT"
+        if low in ("key.cmd", "key.cmd_l", "key.cmd_r"):
+            return "CMD"
+        return None
+
+    def _record_posix_key_event(
+        self,
+        key: Any,
+        is_key_down: bool,
+        app_name: str,
+        window_title: str = "",
+        exe_path: str = "",
+        pid: int | None = None,
+        monotonic_now: float | None = None,
+    ) -> bool:
+        """Process a POSIX pynput key event into aggregate counters only (no raw text)."""
+        if not app_name or app_name.strip().lower() in ("", "desktop"):
+            app_name = "UNKNOWN"
+        if not self._running or self._paused:
+            return False
+        if not self.security.has_keyboard_consent():
+            return False
+        if self.security.is_app_excluded(app_name) or is_sensitive_context(app_name, window_title):
+            with self._lock:
+                self._suspended_sensitive = True
+                self._collector_health = "SUSPENDED (CREDENTIAL_CONTEXT)"
+            return False
+        if self.app_filter is not None and not self.app_filter(app_name, exe_path):
+            return False
+
+        now_m = monotonic_now if monotonic_now is not None else time.monotonic()
+        key_id = normalize_posix_key(key)
+        group = key_group_for_id(key_id)
+        mod_name = self._posix_modifier_name(key_id)
+        phys_key = ("POSIX", key_id)
+        norm_app = app_name or "desktop"
+        attr_pid, attr_status = self._evidence_engine.attribute_project(window_title=window_title)
+        default_mod = get_platform_capabilities().default_modifier_for_shortcuts
+
+        with self._lock:
+            if self._last_any_key_mono > 0 and (now_m - self._last_any_key_mono) > 30.0:
+                self._pressed_mono.clear()
+                self._posix_modifiers.clear()
+            self._last_any_key_mono = now_m
+            self._last_attribution = f"{attr_status}:{attr_pid}" if attr_pid else "UNASSIGNED"
+            self._suspended_sensitive = False
+            if self._collector_health.startswith("SUSPENDED"):
+                self._collector_health = "HEALTHY (RECEIVING_EVENTS)" if self._callback_seen else "HOOK_INSTALLED_AWAITING_EVENTS"
+
+            if mod_name is not None:
+                if is_key_down:
+                    self._posix_modifiers.add(mod_name)
+                else:
+                    self._posix_modifiers.discard(mod_name)
+
+            mod_state = "+".join(sorted(self._posix_modifiers)) if self._posix_modifiers else "NONE"
+            ts_now = now_bundle(include_monotonic=False)
+            is_repeat = False
+
+            if is_key_down:
+                bucket = self._buckets.get(norm_app)
+                if bucket is None:
+                    bucket = _WindowBucket(
+                        app_name=norm_app,
+                        window_start_utc=ts_now.utc_timestamp,
+                        window_start_mono=now_m,
+                    )
+                    self._buckets[norm_app] = bucket
+
+                prev_down = self._pressed_mono.get(phys_key)
+                if prev_down is not None:
+                    is_repeat = True
+                    bucket.repeat_events += 1
+                    self._session_repeat_events += 1
+                    self._pressed_mono[phys_key] = now_m
+                else:
+                    self._pressed_mono[phys_key] = now_m
+                    if bucket.last_key_mono is not None:
+                        gap = now_m - bucket.last_key_mono
+                        if 0.0 < gap <= 5.0:
+                            bucket.active_typing_seconds += gap
+                            self._session_active_typing_seconds += gap
+                    bucket.last_key_mono = now_m
+                    bucket.last_activity_utc = ts_now.utc_timestamp
+                    bucket.last_activity_ist = ts_now.ist_timestamp
+                    self._last_activity_utc = ts_now.utc_timestamp
+                    self._last_activity_ist = ts_now.ist_timestamp
+
+                    bucket.total_keys += 1
+                    bucket.category_counts[group] += 1
+                    bucket.heatmap_counts[key_id] += 1
+                    self._session_total_keys += 1
+                    self._distinct_vk_codes.add(phys_key)
+                    self._session_categories[group] += 1
+                    self._session_app_counts[norm_app] += 1
+
+                    if mod_name is not None:
+                        self._session_modifiers[mod_name] += 1
+
+                    if (
+                        default_mod in self._posix_modifiers
+                        and len(key_id) == 1
+                        and "a" <= key_id.lower() <= "z"
+                    ):
+                        letter_up = key_id.upper()
+                        if letter_up == "Z" and "SHIFT" in self._posix_modifiers:
+                            shortcut_cat = "REDO"
+                        else:
+                            shortcut_cat = SHORTCUT_MAP.get(("CTRL", letter_up), "OTHER_SHORTCUT")
+                        bucket.shortcut_counts[shortcut_cat] += 1
+                        self._session_shortcuts[shortcut_cat] += 1
+            else:
+                down_t = self._pressed_mono.pop(phys_key, None)
+                if down_t is not None:
+                    hold_ms = max(0.0, (now_m - down_t) * 1000.0)
+                    bucket = self._buckets.get(norm_app)
+                    if bucket is not None and hold_ms < 10000.0:
+                        bucket.hold_durations_ms.append(hold_ms)
+
+            ev_id = f"KBE-{uuid.uuid4().hex[:12].upper()}"
+            ev_type = "KEY_DOWN" if is_key_down else "KEY_UP"
+            key_code_int = ord(key_id) if len(key_id) == 1 and ord(key_id) < 128 else 0
+            dedup_k = f"KBE:{self._active_session_id or 'NONE'}:POSIX:{key_id}:{ev_type}:{int(now_m * 10000)}"
+            self._pending_kb_events.append(
+                (
+                    ev_id,
+                    attr_pid,
+                    self._active_session_id,
+                    norm_app,
+                    exe_path,
+                    pid,
+                    key_code_int,
+                    group,
+                    ev_type,
+                    int(is_repeat),
+                    mod_state,
+                    ts_now.utc_timestamp,
+                    ts_now.ist_timestamp,
+                    attr_status,
+                    dedup_k,
+                )
+            )
+            if len(self._pending_kb_events) > 5000:
+                self._pending_kb_events.pop(0)
+                self._dropped_events_estimate += 1
+        return True
 
     def handle_pynput_key_event(
         self,
@@ -871,6 +1129,7 @@ class KeyboardAnalyticsCollector:
             self._ctrl_down = False
             self._alt_down = False
             self._shift_down = False
+            self._posix_modifiers.clear()
         if self._running:
             self._tracking_state = "PAUSED"
             self._collector_health = "PAUSED"
@@ -881,6 +1140,7 @@ class KeyboardAnalyticsCollector:
             self._ctrl_down = False
             self._alt_down = False
             self._shift_down = False
+            self._posix_modifiers.clear()
         if self._running:
             self._paused = False
             self._tracking_state = "ACTIVE"
@@ -899,6 +1159,7 @@ class KeyboardAnalyticsCollector:
             self._ctrl_down = False
             self._alt_down = False
             self._shift_down = False
+            self._posix_modifiers.clear()
         with self._listener_lock:
             self._stop_windows_hook()
             self._stop_pynput_listener()
