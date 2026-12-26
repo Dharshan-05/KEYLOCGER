@@ -1,0 +1,8 @@
+# Base dependencies (mirrors requirements.txt)
+-r requirements.txt
+
+# macOS native window, idle, and permission integration
+pyobjc-core>=10.0
+pyobjc-framework-Cocoa>=10.0
+pyobjc-framework-Quartz>=10.0
+Pillow>=10.0.0
