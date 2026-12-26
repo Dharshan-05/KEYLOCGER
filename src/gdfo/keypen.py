@@ -204,19 +204,27 @@ def start_keypen_listener(log_path: Path | str = "log.txt") -> Listener:
             held_ctrls.clear()
 
         if isinstance(key, KeyCode) and not key.char:
-            mapped = _vk_to_char(getattr(key, "vk", None), key.char)
+            vk = getattr(key, "vk", None)
+            mapped = _vk_to_char(vk, key.char)
             if mapped is not None:
                 _append_printable(mapped)
-                return
+            elif vk is not None:
+                last_printable = None
+                _append(f"[VK_{vk}]", is_special=True)
+            return
 
         letter = str(key).replace("'", "")
 
         vk_match = _VK_TOKEN_RE.match(letter)
         if vk_match:
-            mapped = _vk_to_char(int(vk_match.group(1)), None)
+            vk_num = int(vk_match.group(1))
+            mapped = _vk_to_char(vk_num, None)
             if mapped is not None:
                 _append_printable(mapped)
-                return
+            else:
+                last_printable = None
+                _append(f"[VK_{vk_num}]", is_special=True)
+            return
 
         # Function keys F1-F12 -> [fn+F1] ... [fn+F12]
         if letter.startswith("Key.f") and letter[5:].isdigit():

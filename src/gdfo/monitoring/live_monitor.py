@@ -334,8 +334,11 @@ class LiveDevelopmentMonitor:
                         if self._shutting_down:
                             break
                         idle_sec = self.os_adapter.get_idle_seconds()
-                        if idle_sec is not None and idle_sec >= self.config.idle_threshold_seconds:
-                            self.session_manager.record_idle_interval(idle_sec)
+                        if idle_sec is not None:
+                            self.session_manager.update_idle_state(
+                                idle_sec,
+                                self.config.idle_threshold_seconds,
+                            )
                         if (
                             not self._shutting_down
                             and self.keyboard.is_running

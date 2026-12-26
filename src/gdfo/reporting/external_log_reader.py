@@ -48,6 +48,16 @@ _TRANSPARENT_LEGACY_KEYS = frozenset(
 )
 
 
+def _pop_one_char(out: list[str]) -> None:
+    """Remove exactly one character unless at start of buffer or immediately after newline."""
+    if not out or out[-1].endswith("\n"):
+        return
+    if len(out[-1]) > 1:
+        out[-1] = out[-1][:-1]
+    else:
+        out.pop()
+
+
 def _reconstruct_typed_text(raw_text: str) -> str:
     """Replay keystrokes and special tokens into readable reconstructed typed text."""
     raw_text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
@@ -73,12 +83,11 @@ def _reconstruct_typed_text(raw_text: str) -> str:
 
             upper = bracket_tok.upper()
             if upper == "BACKSPACE":
-                if out and out[-1] != "\n":
-                    out.pop()
+                _pop_one_char(out)
             elif upper == "ENTER":
                 out.append("\n")
             elif upper == "TAB":
-                out.append("    ")
+                out.extend([" ", " ", " ", " "])
             elif upper == "SPACE":
                 out.append(" ")
             elif upper.startswith("CNTRL+") or upper.startswith("FN+"):
@@ -93,17 +102,16 @@ def _reconstruct_typed_text(raw_text: str) -> str:
             elif vk in _NUMPAD_VK_OP_MAP:
                 out.append(_NUMPAD_VK_OP_MAP[vk])
             else:
-                out.append(f"<{vk_str}>")
+                out.append(f"[VK_{vk}]")
         else:
             pos = m.end()
             kname = (legacy_key or "").lower()
             if kname == "backspace":
-                if out and out[-1] != "\n":
-                    out.pop()
+                _pop_one_char(out)
             elif kname == "enter":
                 out.append("\n")
             elif kname == "tab":
-                out.append("    ")
+                out.extend([" ", " ", " ", " "])
             elif kname == "space":
                 out.append(" ")
             elif kname in _TRANSPARENT_LEGACY_KEYS:

@@ -34,6 +34,10 @@ class SessionManager:
     def __init__(self, db: ForensicsDatabase) -> None:
         self.db = db
         self._active: ActiveSessionContext | None = None
+        self._idle_active: bool = False
+        self._idle_started_mono: float | None = None
+        self._idle_recorded_seconds: float = 0.0
+        self._active_segment_start_mono: float | None = None
 
     @property
     def current_session(self) -> ActiveSessionContext | None:
@@ -128,6 +132,10 @@ class SessionManager:
             last_transition_monotonic_ns=mono,
             start_ist=ts.ist_timestamp,
         )
+        self._idle_active = False
+        self._idle_started_mono = None
+        self._idle_recorded_seconds = 0.0
+        self._active_segment_start_mono = time.monotonic()
         return session_id
 
     def pause_session(self) -> bool:
@@ -135,12 +143,14 @@ class SessionManager:
         if self._active is None or self._active.state != SessionState.ACTIVE:
             return False
 
+        self._finalize_idle()
         ts = now_bundle(include_monotonic=True)
         mono = ts.monotonic_ns or time.monotonic_ns()
         elapsed = max(0.0, (mono - self._active.last_transition_monotonic_ns) / 1e9)
         self._active.active_seconds += elapsed
         self._active.last_transition_monotonic_ns = mono
         self._active.state = SessionState.PAUSED
+        self._active_segment_start_mono = None
 
         self.db.execute(
             "UPDATE sessions SET state = 'PAUSED', active_duration_seconds = ? WHERE session_id = ?",
@@ -172,6 +182,7 @@ class SessionManager:
         self._active.paused_seconds += elapsed
         self._active.last_transition_monotonic_ns = mono
         self._active.state = SessionState.ACTIVE
+        self._active_segment_start_mono = time.monotonic()
 
         self.db.execute(
             "UPDATE sessions SET state = 'ACTIVE', paused_duration_seconds = ? WHERE session_id = ?",
@@ -191,6 +202,84 @@ class SessionManager:
             payload={"elapsed_paused_seconds": elapsed},
         )
         return True
+
+    def _clamp_idle_to_active_mono(self, now: float) -> None:
+        if (
+            self._active is not None
+            and self._active_segment_start_mono is not None
+            and now >= self._active_segment_start_mono
+        ):
+            max_active = self._active.active_seconds + max(0.0, now - self._active_segment_start_mono)
+            if self._active.idle_seconds > max_active:
+                self._active.idle_seconds = max_active
+
+    def _finalize_idle(self, now_mono: float | None = None) -> None:
+        """Finalize an active continuous idle interval without emitting a duplicate event."""
+        if not self._idle_active or self._active is None:
+            return
+        now = time.monotonic() if now_mono is None else now_mono
+        if self._idle_started_mono is not None:
+            elapsed_idle = max(0.0, now - self._idle_started_mono)
+            delta = max(0.0, elapsed_idle - self._idle_recorded_seconds)
+            self._idle_recorded_seconds = elapsed_idle
+            if delta > 0:
+                self._active.idle_seconds += delta
+                self._clamp_idle_to_active_mono(now)
+                self.db.execute(
+                    "UPDATE sessions SET idle_duration_seconds = ? WHERE session_id = ?",
+                    (self._active.idle_seconds, self._active.session_id),
+                )
+        self._idle_active = False
+        self._idle_started_mono = None
+        self._idle_recorded_seconds = 0.0
+
+    def update_idle_state(
+        self,
+        idle_seconds: float,
+        threshold_seconds: float,
+        now_mono: float | None = None,
+    ) -> None:
+        """Track continuous OS idle intervals, emitting at most one IDLE_INTERVAL event per period."""
+        if self._active is None or self._active.state != SessionState.ACTIVE:
+            return
+        now = time.monotonic() if now_mono is None else now_mono
+        if idle_seconds >= threshold_seconds:
+            if not self._idle_active:
+                self._idle_active = True
+                self._idle_started_mono = now
+                self._idle_recorded_seconds = 0.0
+                ts = now_bundle(include_monotonic=False)
+                self.db.insert_event(
+                    event_id=f"EVT-{uuid.uuid4().hex[:12].upper()}",
+                    project_id=self._active.project_id,
+                    session_id=self._active.session_id,
+                    utc_timestamp=ts.utc_timestamp,
+                    local_timestamp=ts.local_timestamp,
+                    ist_timestamp=ts.ist_timestamp,
+                    event_source="SessionManager",
+                    event_type="IDLE_INTERVAL",
+                    confidence_status=ConfidenceStatus.VERIFIED.value,
+                    summary=f"Idle threshold reached ({threshold_seconds:.0f}s); idle period started.",
+                    payload={
+                        "threshold_seconds": threshold_seconds,
+                        "observed_os_idle_seconds": idle_seconds,
+                        "state": "STARTED",
+                    },
+                )
+            else:
+                base = self._idle_started_mono if self._idle_started_mono is not None else now
+                elapsed_idle = max(0.0, now - base)
+                delta = max(0.0, elapsed_idle - self._idle_recorded_seconds)
+                self._idle_recorded_seconds = elapsed_idle
+                if delta > 0:
+                    self._active.idle_seconds += delta
+                    self._clamp_idle_to_active_mono(now)
+                    self.db.execute(
+                        "UPDATE sessions SET idle_duration_seconds = ? WHERE session_id = ?",
+                        (self._active.idle_seconds, self._active.session_id),
+                    )
+        elif self._idle_active:
+            self._finalize_idle(now_mono=now)
 
     def record_idle_interval(self, idle_seconds: float) -> None:
         """Record an OS-detected idle interval on the active session."""
@@ -221,6 +310,7 @@ class SessionManager:
         if self._active is None:
             return None
 
+        self._finalize_idle()
         ts = now_bundle(include_monotonic=True)
         mono = ts.monotonic_ns or time.monotonic_ns()
         elapsed = max(0.0, (mono - self._active.last_transition_monotonic_ns) / 1e9)
@@ -288,4 +378,8 @@ class SessionManager:
             logger.exception("Could not persist stop state for session %s", sid)
         finally:
             self._active = None
+            self._idle_active = False
+            self._idle_started_mono = None
+            self._idle_recorded_seconds = 0.0
+            self._active_segment_start_mono = None
         return sid
