@@ -29,11 +29,21 @@ class PlatformCapabilities:
 _cached_caps: PlatformCapabilities | None = None
 
 
+def _module_available(name: str) -> bool:
+    """Safely check whether a module is importable without importing it."""
+    if name in sys.modules:
+        return sys.modules[name] is not None
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ValueError, ModuleNotFoundError):
+        return False
+
+
 def _is_dbus_idle_monitor_reachable() -> bool:
     """Best-effort, non-blocking check for DBus IdleMonitor availability on Linux."""
     if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
         return False
-    return bool(shutil.which("gdbus") or importlib.util.find_spec("dbus") is not None)
+    return bool(shutil.which("gdbus") or _module_available("dbus"))
 
 
 def _detect_platform_capabilities() -> PlatformCapabilities:
@@ -67,7 +77,7 @@ def _detect_platform_capabilities() -> PlatformCapabilities:
                 "GDFO will run in limited mode."
             )
         has_x11_window_tools = bool(
-            shutil.which("xdotool") or importlib.util.find_spec("Xlib") is not None
+            shutil.which("xdotool") or _module_available("Xlib")
         )
         can_measure_idle = bool(shutil.which("xprintidle") or _is_dbus_idle_monitor_reachable())
         return PlatformCapabilities(
