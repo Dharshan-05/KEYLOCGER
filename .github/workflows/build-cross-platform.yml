@@ -83,6 +83,8 @@ jobs:
           chmod +x /usr/local/bin/appimagetool
 
       - name: Create AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
         run: bash packaging/make_appimage.sh
 
       - name: List artifacts
