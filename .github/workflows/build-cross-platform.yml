@@ -87,14 +87,16 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: bash packaging/make_appimage.sh
 
-      - name: List artifacts
-        run: ls -la dist/ Output/ 2>/dev/null || true
+      - name: Verify Linux AppImage
+        run: |
+          set -euo pipefail
+          ls -la Output/ dist/ 2>/dev/null || true
+          test -s Output/GDFO-0.3.1-x86_64.AppImage || (echo "ERROR: missing AppImage" && exit 1)
+          sha256sum Output/GDFO-0.3.1-x86_64.AppImage
 
       - name: Upload Linux AppImage
         uses: actions/upload-artifact@v4
         with:
           name: GDFO-Linux
-          path: |
-            dist/*.AppImage
-            Output/*.AppImage
-          if-no-files-found: warn
+          path: Output/*.AppImage
+          if-no-files-found: error

@@ -50,3 +50,7 @@ GDFO remains Windows-primary and additionally provides cross-platform foundation
 - **macOS `.app` / `.dmg`**: run `bash packaging/make_dmg.sh` on macOS (uses `gdfo-macos.spec`; place `assets/gdfo.icns` for a native `.icns` icon).
 - **Linux AppImage**: run `bash packaging/make_appimage.sh` on Linux with `appimagetool` available (uses `gdfo-linux.spec` and `packaging/gdfo.desktop`).
 
+### CI & Releases
+- **Cross-platform builds**: `.github/workflows/build-cross-platform.yml` builds macOS DMG and Linux AppImage artifacts on pushes to `main` (and `workflow_dispatch`). The Linux job runs with `APPIMAGE_EXTRACT_AND_RUN=1`, verifies `Output/GDFO-0.3.1-x86_64.AppImage` (`sha256sum`), and uploads only `Output/*.AppImage` with `if-no-files-found: error`.
+- **Tagged releases**: `.github/workflows/release.yml` builds, verifies, and publishes macOS and Linux artifacts when pushing a `v*` tag (attach the locally built Windows `Output/KEYLOCGER-Setup.exe` separately if desired).
+
