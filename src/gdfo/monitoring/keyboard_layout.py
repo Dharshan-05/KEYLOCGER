@@ -201,8 +201,88 @@ _LEGACY_ALIASES: dict[str, str] = {
 }
 
 
+_POSIX_SYMBOL_CHARS: frozenset[str] = frozenset(
+    ".,;'/" + "[]\\-=`!@#$%^&*()_+{}|:\"<>?~"
+)
+_POSIX_MAIN_TYPING_KEYS: frozenset[str] = frozenset(
+    {"key.space", "space", "key.backspace", "backspace", "key.tab", "tab", "key.enter", "enter", "key.return"}
+)
+_POSIX_FUNCTION_KEYS: frozenset[str] = frozenset(
+    {"key.esc", "key.escape", *(f"key.f{i}" for i in range(1, 13))}
+)
+_POSIX_ARROW_KEYS: frozenset[str] = frozenset(
+    {"key.up", "key.down", "key.left", "key.right"}
+)
+_POSIX_NAVIGATION_KEYS: frozenset[str] = frozenset(
+    {"key.home", "key.end", "key.page_up", "key.page_down", "key.insert", "key.delete"}
+)
+_POSIX_MODIFIER_KEYS: frozenset[str] = frozenset(
+    {
+        "key.shift",
+        "key.shift_l",
+        "key.shift_r",
+        "key.ctrl",
+        "key.ctrl_l",
+        "key.ctrl_r",
+        "key.alt",
+        "key.alt_l",
+        "key.alt_r",
+        "key.alt_gr",
+        "key.cmd",
+        "key.cmd_l",
+        "key.cmd_r",
+    }
+)
+_POSIX_NUMPAD_KEYS: frozenset[str] = frozenset({"key.num_lock"})
+
+
+def normalize_posix_key(key: Any) -> str:
+    """Normalize a pynput Key/KeyCode (or compatible stub/string) into a canonical POSIX key_id."""
+    if key is None or isinstance(key, bool):
+        return "UNKNOWN"
+
+    char_attr = getattr(key, "char", None)
+    if isinstance(char_attr, str) and char_attr:
+        if char_attr == " ":
+            return "Key.space"
+        if char_attr == "\t":
+            return "Key.tab"
+        if char_attr in ("\n", "\r"):
+            return "Key.enter"
+        if char_attr == "\x08":
+            return "Key.backspace"
+        if len(char_attr) == 1:
+            return char_attr
+
+    name_attr = getattr(key, "name", None)
+    if isinstance(name_attr, str) and name_attr.strip():
+        return f"Key.{name_attr.strip().lower()}"
+
+    if isinstance(key, str):
+        token = key.strip()
+        if len(token) >= 3 and ((token[0] == "'" and token[-1] == "'") or (token[0] == '"' and token[-1] == '"')):
+            token = token[1:-1]
+        if not token:
+            return "UNKNOWN"
+        low = token.lower()
+        if low.startswith("key."):
+            return f"Key.{low[4:]}"
+        if low in ("space", "backspace", "tab", "enter", "return"):
+            return f"Key.{low}"
+        return token
+
+    try:
+        raw = str(key).strip()
+    except TypeError:
+        return "UNKNOWN"
+    if raw.startswith("Key."):
+        return f"Key.{raw[4:].lower()}"
+    return "UNKNOWN"
+
+
 def key_group_for_id(key_id: str) -> str:
-    """Return canonical keyboard section group for a key_id."""
+    """Return canonical keyboard section group for a Windows or POSIX key_id."""
+    # Existing Windows key IDs (unchanged)
     spec = KEY_SPEC_BY_ID.get(key_id)
     if spec is not None:
         return spec.group
@@ -218,7 +298,28 @@ def key_group_for_id(key_id: str) -> str:
         return "ARROWS"
     if key_id in ("UNKNOWN", "OTHER", "IME"):
         return "UNKNOWN"
-    return "MAIN_TYPING"
+
+    # POSIX key IDs
+    if len(key_id) == 1:
+        ch = key_id
+        if ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9") or ch in _POSIX_SYMBOL_CHARS:
+            return "MAIN_TYPING"
+        return "UNKNOWN"
+
+    low = key_id.lower()
+    if low in _POSIX_MAIN_TYPING_KEYS:
+        return "MAIN_TYPING"
+    if low in _POSIX_FUNCTION_KEYS:
+        return "FUNCTION"
+    if low in _POSIX_ARROW_KEYS:
+        return "ARROWS"
+    if low in _POSIX_NAVIGATION_KEYS:
+        return "NAVIGATION"
+    if low in _POSIX_MODIFIER_KEYS:
+        return "MODIFIER"
+    if low in _POSIX_NUMPAD_KEYS or low.startswith("key.numpad"):
+        return "NUMPAD"
+    return "UNKNOWN"
 
 
 @dataclass(slots=True)
